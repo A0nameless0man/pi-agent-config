@@ -44,16 +44,17 @@ Windows（改模板/加 skill/插件源码）
 - packages 新增（如 `npm:pi-sessions`）要写进 `settings.json.example` 的 packages 数组，
   各机 pull + refresh 后 pi 启动时自动安装（或手动 `pi install npm:<pkg>`）
 - **`pi-sessions` 已改为自维护 fork**：`git:github.com/A0nameless0man/pi-sessions`（原 `npm:pi-sessions`）。
-  fork 上两个补丁 commit（2026-11-09 rebase 到上游 0.23.0）：标题输入文本化+遵循 ACP 压缩状态+失败请求落盘、
-  默认标题 prompt 要求使用对话语言。原 stale ctx 补丁已被上游 0.20.1 `4a96672` 修复，已弃。
-  另有本地补丁 `fix(session-messaging)`：broker client socket + 重连定时器 `unref()`——
+  fork 上 4 个补丁 commit（2026-12-02 rebase 到上游 fac65d6，Pi 1.7.0 基线，五机同步完毕）：①② 标题输入文本化+遵循 ACP 压缩状态+失败请求落盘、默认标题 prompt 要求使用对话语言；③ broker client socket + 重连定时器 `unref()`——
   `-p/--no-session` 无会话生命周期，onSessionShutdown 的 disconnect() 永不触发，
-  ref'd pipe socket 会让 node 进程永不退出（Windows 实测 `pi -p` 打印回复后挂死）。
-  排障期临时 pin 分支 `pin/cc57199` = 上游 0.20.2+ 旧稳定点，settings 里
-  `git:github.com/A0nameless0man/pi-sessions@pin/cc57199` 后缀可指定分支。上游发版后在该仓库
+  ref'd pipe socket 会让 node 进程永不退出（Windows 实测 `pi -p` 打印回复后挂死）；
+  ④ TurnMessageDelivery flush 成功后 emit `pi-sessions:turn_message`（bg-task join 唤醒，
+  见 extensions/bg-task/DESIGN.md §5.6）。
+  上游发版后在该仓库
   `git fetch upstream && git rebase upstream/main && git push origin main`，各机 pull + refresh 即生效
   （pi 的 git 包跟踪 main，改完必须 push 才装得到；重装/更新用 `pi update git:github.com/A0nameless0man/pi-sessions`；
-  force-push 后 `pi update --extensions` 不可靠，须手动进包目录 `git fetch origin && git reset --hard origin/main` 并逐台核对检出 SHA）
+  force-push 后 `pi update --extensions` 不可靠，须手动进包目录 `git fetch origin && git reset --hard origin/main` 并逐台核对检出 SHA）。
+  已知非回归问题（2026-12-02 五机 pi 1.7.0 实测）：Windows `-p` 冷启动 jiti 编译可达 2-3 分钟（Defender 放大，热后正常）；
+  Windows `-p` 退出挂起另因 openviking 扩展 keep-alive socket（已由 OV 本地补丁⑥修复，见下节）
 - github.com:443 在部分内网机器**间歇性阻断**：pull 失败静默重试 2-3 轮（GnuTLS -110 /
   超时属预期）；install.sh HTTPS 克隆失败会自动退试 SSH remote，也可 `PI_AGENT_REPO_URL` 覆盖
 
@@ -109,7 +110,15 @@ ssh <host> 'ZKEY=$(sed -n 1p /tmp/.pi-sync-keys); OVK=$(sed -n 2p /tmp/.pi-sync-
 
 ## OpenViking 扩展本地补丁（勿丢，重装/升级会覆盖，必须重打）
 
-官方扩展来自 volcengine/OpenViking upstream（`install.sh --harness pi` 安装于 `extensions/openviking/`）。共三处偏离 upstream：
+官方扩展来自 volcengine/OpenViking upstream（`install.sh --harness pi` 安装于 `extensions/openviking/`）。共四处偏离 upstream：
+
+### 0. index.ts：headless 退出挂死修复（2026-12-02，补丁⑥）
+
+OV 客户端（mypyc 编译不可改）对 endpoint 保持 keep-alive **ref'd socket**，`-p/--no-session` 回合结束后
+进程永不退出（`process._getActiveHandles()` 句柄转储实证：`Socket <endpoint-ip>:1933 ref=true`，
+Windows `pi -p` 退出挂起 ~50% 复现，Linux 无 OV 配置的机器不受影响）。修复：`agent_end` 后（回合内 OV 调用
+已全部完成）遍历活跃句柄，对 remoteAddress 等于 `config.endpoint` hostname 的空闲 socket `unref()`。
+交互模式进程常驻不受影响。验证：extensions/openviking/tests 57/57 绿 + esbuild 语法检查通过。
 
 ### 1. lib/uri-guard-adapter.mjs（+ tests/uri-guard.test.mjs）
 

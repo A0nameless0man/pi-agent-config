@@ -287,7 +287,38 @@ export default async function (pi: ExtensionAPI) {
   // --- agent_end ---
   pi.on("agent_end", async (_event, _ctx) => {
     recall.invalidate();
+    unrefOvSockets();
   });
+
+  // ================================================================
+  // LOCAL PATCH ⑥: -p/--no-session 退出挂死修复(2026-12-02)
+  // ================================================================
+  // OV 客户端(mypyc 编译,不可改)对 endpoint 保持 keep-alive ref'd socket;
+  // headless(-p)回合结束后该句柄阻止进程退出(句柄转储实证: Socket <endpoint> ref=true,
+  // Windows pi -p 退出挂起 ~50% 复现)。agent_end 时回合内 OV 调用已全部完成,
+  // 此时对指向 OV endpoint 的空闲 socket unref:交互模式进程常驻不受影响,
+  // headless 模式得以正常退出。 OV endpoint 变更/多实例时按 config.endpoint 动态匹配。
+  const ovEndpointHost = (() => {
+    try {
+      const u = new URL(config.endpoint);
+      // IPv6 字面量 host 带[] (形如 [::1]:1933),与 remoteAddress(无[])对齐时剥掉
+      return { host: u.host, hostname: u.hostname.replace(/^\[|\]$/g, "") };
+    } catch {
+      return { host: "", hostname: "" };
+    }
+  })();
+  function unrefOvSockets(): void {
+    if (!ovEndpointHost.host) return;
+    const handles = (process as unknown as { _getActiveHandles?: () => unknown[] })._getActiveHandles?.() ?? [];
+    for (const handle of handles) {
+      const s = handle as { constructor?: { name?: string }; remoteAddress?: string; unref?: () => void };
+      if (s?.constructor?.name !== "Socket" || !s.remoteAddress) continue;
+      const peer = s.remoteAddress.replace(/^::ffff:/, "");
+      if (ovEndpointHost.hostname && peer === ovEndpointHost.hostname) {
+        try { s.unref(); } catch { /* 已销毁的 socket 上 unref 可能抛错,忽略 */ }
+      }
+    }
+  }
 
   // ================================================================
   // Commands

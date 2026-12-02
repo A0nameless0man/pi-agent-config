@@ -191,8 +191,8 @@ graph TD
 
 GitHub 账号 `A0nameless0man` 下维护第三方 pi 扩展的私有 fork，用于在上游破损或缺失修复时承载本地补丁。约定：fork 的 `main` = 上游镜像（只 fast-forward）；补丁一律走 `fix/<topic>` 分支，上游吸收或自行解决后删除分支。settings.json 的 packages 经模板（settings.json.example）同步，各机需跟进模板变更（settings 本体不入库，易漂移）。当前存在的 fork：
 
--   `A0nameless0man/pi-goal-list-loop-audit`（glla）。历史补丁（Windows .cmd spawn、abort 续跑）均已被上游吸收，当前零补丁；settings 指向 fork `main`（镜像，滞后由人控制）。上游再出致命 bug 时：修复落 fork 分支，settings 改为 `git:github.com/A0nameless0man/pi-goal-list-loop-audit@<branch>`（`@` 后缀 pin 分支，防 pi 自动 reset 回坏 main）
--   `A0nameless0man/pi-sessions`（上游 thurstonsand/pi-sessions）。`main` 携带 4 个补丁（2026-12-02 时点）：①② auto-title 两补丁（标题输入文本化+遵循 ACP 压缩状态+失败请求落盘；默认标题 prompt 要求使用对话语言，2026-10-24 rebase 到上游 0.20.2+）；③ broker client socket/重连定时器 unref() 修复 `pi -p` 无会话路径挂死（9b1b5d5）；④ TurnMessageDelivery flush 成功后 emit `pi-sessions:turn_message`，供 bg-task join 感知跨会话消息投递（b077534，配套 extensions/bg-task/DESIGN.md §5.6）。原 stale ctx 崩溃补丁已被上游 0.20.1 `4a96672` 以更完整方案修复，rebase 时弃用。镜像同步时先 rebase 补丁再推（上游已到 v0.24.0）
+-   `A0nameless0man/pi-goal-list-loop-audit`（glla，上游 DraconDev/pi-goal-list-loop-audit）。历史补丁（Windows .cmd spawn、abort 续跑）均已被上游吸收，当前零补丁；settings 指向 fork `main`（镜像，滞后由人控制）。2026-12-02 ff 至上游 ca4f1e65（+351 提交，随五机 pi 1.7.0 升级同步）。上游再出致命 bug 时：修复落 fork 分支，settings 改为 `git:github.com/A0nameless0man/pi-goal-list-loop-audit@<branch>`（`@` 后缀 pin 分支，防 pi 自动 reset 回坏 main）
+-   `A0nameless0man/pi-sessions`（上游 thurstonsand/pi-sessions）。`main` 携带 4 个补丁（2026-12-02 已 rebase 到上游 fac65d6，Pi 1.7.0 基线）：①② auto-title 两补丁（标题输入文本化+遵循 ACP 压缩状态+失败请求落盘；默认标题 prompt 要求使用对话语言）；③ broker client socket/重连定时器 unref() 修复 `pi -p` 无会话路径挂死；④ TurnMessageDelivery flush 成功后 emit `pi-sessions:turn_message`，供 bg-task join 感知跨会话消息投递（配套 extensions/bg-task/DESIGN.md §5.6）。五机 pi 1.7.0 + f055a3a 实测 Linux/WSL `pi -p` 冒烟全绿；Windows `-p` 已知问题（非 fork 回归）：① openviking 扩展 keep-alive ref'd socket 致退出挂起（已加 OV 本地补丁⑥修复）；② 冷启动 jiti 编译可达 2-3 分钟。原 stale ctx 崩溃补丁已被上游 0.20.1 `4a96672` 以更完整方案修复，rebase 时弃用。镜像同步时先 rebase 补丁再推
 
 ---
 
