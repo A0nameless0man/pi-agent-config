@@ -28,7 +28,7 @@
  * (role=system),且 compaction/branch_summary entry 会展开出 compactionSummary /
  * branchSummary 消息;context 事件的 event.messages 过滤了 system 消息。旧的
  * "entry 列表与 messages 1:1"假设因此失效,导致 aligned 恒为 false、标签整体不注入
- * (模型看不到任何 <acp-id>)。现在用 getAlignmentRows 复刻 pi 的投影规则做对齐。
+ * (模型看不到任何注入标签;当时标签名还是 <acp-id>)。现在用 getAlignmentRows 复刻 pi 的投影规则做对齐。
  *
  * pi ≥1.0 兼容(2026-10-03 修复):assistant 响应失败(连接错误等)时,pi 核心恢复逻辑
  * (_omitRecoveryAttempt)会 appendContextEdit(targetId, null) 把失败消息从投影中删除。
@@ -36,6 +36,16 @@
  * 旧版 getAlignmentRows 仍给被删消息计一行 → aligned 恒为 false → prune 静默失效。
  * 实证:小书痴会话 2026-10-02T14-08-53,15:31:01 一条 context_edit 之后所有 compress
  * 都不再减少实际出站 token(compress 工具仍报成功,状态照常增长)。
+ *
+ * 幻觉标签治理(2026-12-02):注入标签 <acp-id> 改名 <msg-ref>,并从消息结尾移到开头。
+ * 实证(2026-11~12 多个 worker 会话):"acp" 对模型是无意义缩写,而"每条消息都以同一
+ * 标签结尾"是强重复模式,直接诱发输出端补全 "mNNNNN</acp-id>" 式幻觉;变体(</acp_id>/
+ * </acp--id>/<acip-id>/<ac_p_id>)还逃过了旧剥离器(只认 <acp-[a-z]+>),永久污染 transcript。
+ * 现为三道防线:① 自描述标签名 + 开头注入(消除结尾补全诱因;纯 toolCall 消息不注入
+ * 不造块,并向模型说明该规则以鼓励简短陈述意图/结果);② guidelines 事前告知
+ * (refs 只作工具参数,禁止出现在正文);③ message_end 兑底:精确名窄剥离(私有名零误伤)
+ * + 注入号邻域探测(K/K+1/K+2,K = 对齐行数,本消息下轮请求的注入号 = K+1)→ 下一 turn
+ * 轻提醒。变体家族(asq-id/acp_id/…)按用户裁定不枚举不剥离(无法穷举且宽匹配易误伤)。
  *
  * 设计文档:C:\Users\hugua\project-codes\experiment\opencode-acp\PORT_TO_PI_DESIGN.md
  */
@@ -46,8 +56,8 @@ import { Type } from "typebox";
 const STATE_TYPE = "acp-state"; // pi.appendEntry 的 customType(不参与 LLM 上下文)
 const REF_PREFIX = "m";
 const REF_WIDTH = 5;
-const ID_TAG_OPEN = `<acp-id>`;
-const ID_TAG_CLOSE = `</acp-id>`;
+const ID_TAG_OPEN = `<msg-ref>`;
+const ID_TAG_CLOSE = `</msg-ref>`;
 const REF_RE = /^m(\d{1,5})$/;
 const BLOCK_REF_RE = /^b(\d+)$/;
 
@@ -62,6 +72,13 @@ const TARGET_RATIO = 0.18;
 const SOFT_LIMIT_RATIO = 0.25;
 const HARD_LIMIT_RATIO = 0.32;
 const FORCED_NUDGE_TURN_GAP = 8; // 硬限强制提示的最小 turn 间隔
+// 裸 ref 回声提醒:探测到输出含注入号邻域的 mNNNNN 后下一 turn 注入,间隔防骚扰
+const REF_ECHO_REMIND_TURN_GAP = 8;
+const REF_ECHO_REMINDER =
+	"[context-prune] Reminder: your previous reply contained message-ref ids (mNNNNN format). Those ids are " +
+	"system-injected markers for compress/decompress parameters only — the user cannot see them, and emitting " +
+	"them in reply text is transcript noise. Do not output refs, tag-like markers, or invented ids in your " +
+	"text; describe things in plain language instead.";
 const REPEAT_GROWTH_RATIO = 0.1; // 提示后未压缩:用量再涨 10% 才允许同边界重复提示
 
 function envInt(name: string, dflt: number): number {
@@ -118,6 +135,8 @@ interface NudgeState {
 	lastNudgeUsage: number; // 上次实际注入提示时的用量(频控基线,compress 成功后重置)
 	turnCounter: number; // 会话累计 turn 数(硬限间隔控制)
 	lastNudgeTurn: number; // 上次注入提示时的 turnCounter
+	refEchoPending: boolean; // 输出中出现注入号邻域的裸 mNNNNN,待下一 turn 注入轻提醒
+	lastRefEchoTurn: number; // 上次注入 ref 回声提醒的 turnCounter(频控)
 }
 
 interface SessionState {
@@ -141,7 +160,16 @@ function freshState(sessionId: string | null): SessionState {
 			nextBlockId: 1,
 			nextRunId: 1,
 		},
-		nudge: { pending: false, reason: "", markedAtUsage: 0, lastNudgeUsage: 0, turnCounter: 0, lastNudgeTurn: 0 },
+		nudge: {
+			pending: false,
+			reason: "",
+			markedAtUsage: 0,
+			lastNudgeUsage: 0,
+			turnCounter: 0,
+			lastNudgeTurn: 0,
+			refEchoPending: false,
+			lastRefEchoTurn: 0,
+		},
 	};
 }
 
@@ -205,6 +233,8 @@ function reviveState(data: any, sid: string): SessionState {
 			lastNudgeUsage: typeof n.lastNudgeUsage === "number" ? n.lastNudgeUsage : 0,
 			turnCounter: typeof n.turnCounter === "number" ? n.turnCounter : 0,
 			lastNudgeTurn: typeof n.lastNudgeTurn === "number" ? n.lastNudgeTurn : 0,
+			refEchoPending: n.refEchoPending === true,
+			lastRefEchoTurn: typeof n.lastRefEchoTurn === "number" ? n.lastRefEchoTurn : 0,
 		},
 		modelContextLimit: data?.modelContextLimit,
 	};
@@ -314,24 +344,29 @@ function entryMessage(entry: any): any {
 	return entry?.message ?? entry?.data ?? undefined;
 }
 
-/** 给一条消息追加 acp-id 标签(就地修改 deep copy) */
+/** 给一条消息的开头插入 msg-ref 标签(就地修改 deep copy)。
+ *  位置在开头而非结尾:结尾注入让"每条消息都以 </tag> 收尾"成为强模式,模型输出端
+ *  会模式补全出结尾标签流(2026-11 实证的主要幻觉形态);开头注入没有结尾补全诱因,
+ *  没有 text block(纯 toolCall 消息,agentic 会话里占多数)就不注入、也不新建块
+ *  (用户裁定:无中生有的文本块本身是异常模式):这些消息的 ref 由相邻标签隐含覆盖
+ *  (ref 按对齐行序号分配,compress 范围照常可达),search_context 仍能给它们的 ref;
+ *  guidelines 会向模型说明该规则,鼓励在开工/转向时写简短正文。 */
 function injectIdTag(msg: any, ref: string): void {
 	if (!msg || typeof msg !== "object") return;
-	const tag = `${ID_TAG_OPEN}${ref}${ID_TAG_CLOSE}`;
 	const c = msg.content;
 	if (typeof c === "string") {
-		msg.content = c.endsWith("\n") ? c + tag : c + "\n" + tag;
+		if (!c.trim()) return;
+		const tag = `${ID_TAG_OPEN}${ref}${ID_TAG_CLOSE}`;
+		msg.content = tag + (c.startsWith("\n") ? c : "\n" + c);
 	} else if (Array.isArray(c)) {
-		// 找最后一个 text block 追加
-		for (let i = c.length - 1; i >= 0; i--) {
-			if (c[i]?.type === "text") {
-				const t = c[i].text as string;
-				c[i].text = t.endsWith("\n") ? t + tag : t + "\n" + tag;
+		// 插进第一个非空 text block(跳过 thinking 等非文本块);没有就不注入
+		for (const b of c) {
+			if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
+				const tag = `${ID_TAG_OPEN}${ref}${ID_TAG_CLOSE}`;
+				b.text = tag + (b.text.startsWith("\n") ? b.text : "\n" + b.text);
 				return;
 			}
 		}
-		// 无 text block,新建一个
-		c.push({ type: "text", text: tag });
 	}
 }
 
@@ -427,12 +462,12 @@ function computeLimits(window: number): AcpLimits {
 function nudgeText(tokens: number, limits: AcpLimits, hint = ""): string {
 	const need = Math.max(0, tokens - limits.target);
 	return (
-		`[acp] Context check-in: ${tokens.toLocaleString()} tokens (${((tokens / limits.window) * 100).toFixed(1)}% of ${limits.window.toLocaleString()}). ` +
+		`[context-prune] Context check-in: ${tokens.toLocaleString()} tokens (${((tokens / limits.window) * 100).toFixed(1)}% of ${limits.window.toLocaleString()}). ` +
 		`Usage is above the ~${limits.soft.toLocaleString()} working band. When current work reaches a stopping point, ` +
-		`use \`compress\` (mNNNNN refs from <acp-id> tags as startId/endId) to summarize completed ranges ` +
+		`use \`compress\` (mNNNNN refs from <msg-ref> tags as startId/endId) to summarize completed ranges ` +
 		`and free ~${need.toLocaleString()} tokens, bringing usage toward ~${limits.target.toLocaleString()}. ` +
 		`If everything is genuinely still in active use, continue and compress later. ` +
-		`Do not include <acp-id> tags in your output — they are system-injected refs.` +
+		`Do not echo <msg-ref> tags in your output — they are system-injected markers, not content.` +
 		hint
 	);
 }
@@ -858,22 +893,41 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// ---- message_end: 清除模型输出里幻觉的 <acp-*> 标签 ----
-	pi.on("message_end", async (event, _ctx) => {
+	// ---- message_end: 幻觉防护(用户裁定 2026-12-02:变体家族不枚举、不宽剥离,易误伤)----
+	// ① 窄剥离:只剥本扩展注入的精确 <msg-ref> 标签(含紧邻裸 ref)——名字私有,零误伤;
+	// ② 注入号邻域探测:正文出现 mNNNNN 且落在 K/K+1/K+2(K = 对齐行数;pi 在 message_end
+	//    时消息尚未入库,故本消息下轮请求的注入号 = K+1)。K = 生成时刚看到的最后一个标签
+	//    (实证中主要的回声形态),K+1 = 给自己"编"的号,K+2 = 自己号+1。窗口外(含正文里
+	//    合法讨论旧 ref)一律不碰。变体(asq-id/acp_id/…)靠预防压低,不检测不剥离。
+	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const msg = event.message as any;
-		let changed = false;
 		const c = msg.content;
-		if (Array.isArray(c)) {
-			const newC = c.map((b: any) => {
-				if (b?.type === "text" && typeof b.text === "string" && b.text.includes("<acp-")) {
-					changed = true;
-					return { ...b, text: stripAcpTags(b.text) };
+		if (!Array.isArray(c)) return;
+		let changed = false;
+		let echoedRef = false;
+		const k = getAlignmentRows(ctx).length; // 本消息尚未入库,注入号 = k+1
+		const newC = c.map((b: any) => {
+			if (b?.type !== "text" || typeof b.text !== "string") return b;
+			const t = stripEchoedRefTags(b.text);
+			if (t !== b.text) changed = true;
+			if (!echoedRef) {
+				for (const m of b.text.matchAll(/\bm\d{4,5}\b/g)) {  // 扫原文:剥离会吃掉紧邻裸 ref,别让回声证据消失
+					const n = parseInt(m[0].slice(1), 10);
+					if (n >= k && n <= k + 2) {
+						echoedRef = true;
+						break;
+					}
 				}
-				return b;
-			});
-			if (changed) return { message: { ...msg, content: newC } };
+			}
+			return t !== b.text ? { ...b, text: t } : b;
+		});
+		if (echoedRef) {
+			const state = loadState(ctx);
+			state.nudge.refEchoPending = true;
+			// 不 saveState:提醒是短周期信号,崩溃丢一次无妨,省一条 custom entry
 		}
+		if (changed) return { message: { ...msg, content: newC } };
 	});
 
 	// ---- context: 核心流水线(sync → prune → 注入 id 标签)----
@@ -890,7 +944,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			console.error(`[acp] ALIGNMENT BROKEN: rows=${rows.length} msgs=${msgs.length} — prune & id-tag injection disabled this request`);
 		}
 
-		// prune + 注入 acp-id 标签(单循环完成:先决定保留,保留则就地注入标签)
+		// prune + 注入 msg-ref 标签(单循环完成:先决定保留,保留则就地注入标签)
 		const refByEntryId = buildRefMap(rows);
 		const hasCompressed = Object.keys(state.prune.byMessageId).length > 0;
 		// 锚点隐藏:被完全消费的 compress 调用(摘要已被高层块取代)整体移出上下文
@@ -913,6 +967,15 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			const ref = entryId ? refByEntryId.get(entryId) : undefined;
 			if (ref) injectIdTag(msg, ref); // 就地改 deep copy,安全;其他 handler 看到的是返回后的数组
 			retained.push(msg);
+		}
+
+		// ---- 消费 ref 回声提醒:瞬态 user 消息,不落盘;间隔频控防骚扰 ----
+		if (state.nudge.refEchoPending) {
+			state.nudge.refEchoPending = false;
+			if (state.nudge.turnCounter - state.nudge.lastRefEchoTurn >= REF_ECHO_REMIND_TURN_GAP) {
+				state.nudge.lastRefEchoTurn = state.nudge.turnCounter;
+				retained.push({ role: "user", content: [{ type: "text", text: REF_ECHO_REMINDER }] } as any);
+			}
 		}
 
 		// ---- 消费 pending 提示:瞬态 user 消息,仅本次请求可见,不写入 session、不堆积 ----
@@ -946,7 +1009,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		label: "Compress Context",
 		description:
 			"Compress one or more conversation ranges into summaries. Each range needs startId/endId " +
-			"(the mNNNNN refs shown in <acp-id> tags) and a `summary` you write that replaces all content in the range. " +
+			"(the mNNNNN refs shown in the <msg-ref> tag at the start of each message) and a `summary` you write that replaces all content in the range. " +
 			"Keep only essential details: conclusions, file paths, decisions, exact values. The summary replaces the " +
 			"original messages in future context — write it as if the team needs to continue from it. Batch multiple " +
 			"non-overlapping ranges in one call. Never compress the last few messages (still in active use). " +
@@ -956,20 +1019,26 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		promptGuidelines: [
 			"Use compress to summarize COMPLETED conversation ranges (concluded topics, verbose exploration, " +
 				"repetitive tool output) into concise summaries, freeing context. Specify boundaries with the mNNNNN " +
-				"refs from <acp-id> tags and write a complete technical summary.",
+				"refs from <msg-ref> tags and write a complete technical summary.",
 			"When old compress blocks accumulate, distill them: compress with startId/endId as block refs (bN..bM) " +
 				"replaces several old summaries with one higher-tier summary.",
-			// 模型模仿输出里的 <acp-id> 会把假 ref 写进 transcript(compress 按位置分配号,
-			// 假号指向错位),message_end 剥离只是兜底;事前告知从源头避免
-			"<acp-id> tags are system-injected message references — do not include them in your output. " +
-				"To reference a message, pass its mNNNNN/bN value as a compress parameter instead.",
+			// 模型把 ref 写进正文会污染 transcript 且用户看不见(标签只在请求时注入),
+			// message_end 探测 + 提醒是兜底;事前告知从源头避免。refs 只活在工具参数里,
+			// 不给"正文可引用裸 mNNNNN"的许可——那正是回声探测要拦的模式。同时向模型说明
+			// "无正文不注入"规则,把机制转化为行为引导:开工/转向时写简短正文,消息才有
+			// 可寻址的标签,后续 compress 也有更好的摘要素材
+			"<msg-ref> tags at the start of each message are system-injected markers — do not include them in your output. " +
+				"Refs exist only as compress/decompress parameters: never put mNNNNN ids, tag-like markers, or invented ids in your reply text. " +
+				"Messages with no text of your own carry no ref tag — so briefly state your intent before starting a piece of " +
+				"work or exploration, and state findings, results, or decisions when completing or pivoting; " +
+				"these short statements keep each step addressable and summarizable.",
 		],
 		parameters: Type.Object({
 			content: Type.Array(
 				Type.Object({
 					topic: Type.Optional(Type.String({ description: "Short label (3-5 words) for this range" })),
 					startId: Type.String({
-						description: "Start ref: mNNNNN (message, from <acp-id> tag) or bN (block id, for tier distillation)",
+						description: "Start ref: mNNNNN (message, from the <msg-ref> tag) or bN (block id, for tier distillation)",
 					}),
 					endId: Type.String({
 						description: "End ref (inclusive): mNNNNN or bN. Must match startId's kind.",
@@ -1010,7 +1079,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				const startIdx = refToIndex(item.startId);
 				const endIdx = refToIndex(item.endId);
 				if (startIdx === null || endIdx === null) {
-					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (use mNNNNN from <acp-id> tags)`);
+					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (copy mNNNNN from <msg-ref> tags)`);
 					continue;
 				}
 				if (startIdx >= rows.length || endIdx >= rows.length) {
@@ -1300,10 +1369,17 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	});
 }
 
-// ============ 辅助 ============
-function stripAcpTags(text: string): string {
-	// 删除所有 <acp-...>...</acp-...> 标签及未配对的 <acp-...>
-	return text
-	.replace(/<acp-[a-z]+>[^<]*<\/acp-[a-z]+>/g, "")
-	.replace(/<acp-[a-z]+[^>]*\/?>/g, "");
+// ============ 幻觉标签窄剥离(message_end 兜底①) ============
+// 只剥本扩展注入的精确标签名 <msg-ref>(配对/未配对/带属性/紧邻裸 ref 一起删):
+// 名字是本扩展私有的,正文不可能合法包含,零误伤。用户裁定(2026-12-02):不做变体
+// 家族枚举(asp-id/acp_id/… 无法穷举,宽匹配易误伤),残余变体靠预防压低
+// (自描述名 + 开头注入 + guidelines),检测改走注入号邻域探测 + 轻提醒(兜底②)。
+const ECHO_TAG_RE_SRC = "(?:m\\d{1,5}\\s*)?</?msg-ref(?:\\s[^<>]*)?>(?:\\s*m\\d{1,5})?";
+
+function containsEchoedRefTag(text: string): boolean {
+	return new RegExp(ECHO_TAG_RE_SRC, "i").test(text);
+}
+
+function stripEchoedRefTags(text: string): string {
+	return text.replace(new RegExp(ECHO_TAG_RE_SRC, "gi"), "").replace(/\n{3,}/g, "\n\n");
 }

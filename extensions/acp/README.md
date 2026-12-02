@@ -14,7 +14,7 @@
 |---|---|
 | `compress` 工具 | 模型传 `{content[]{startId,endId,summary}}`,扩展解析范围+建块,无独立 LLM 调用 |
 | prune | `context` 事件里删除被压缩消息,保留第一条 user |
-| mNNNNN 标识 | 按 entry 顺序确定性分配,注入 `<acp-id>mNNNNN</acp-id>` 标签 |
+| msg-ref 标识 | 按 entry 顺序确定性分配，在每条消息**开头**注入 `<msg-ref>mNNNNN</msg-ref>` 标签（2026-12-02 起自描述命名并移到开头；纯 toolCall 消息不注入不造块） |
 | toolCall 配对保护 | 压缩范围边界自动调整,不拆散 assistant(toolCall)↔ toolResult 对 |
 | `decompress` 工具 | 停用块 → 消息重现;tier≥2 上翻一代（复活直接子块，其摘要重现，孙代仍折叠） |
 | **tier 2/3 蒸馏（二期 2026-10-02）** | compress 的 startId/endId 也接受块引用 `bN..bM`（端点须活跃，中段对 inactive 透明）：同层旧块折成 ONE 高层块（T1→T2→T3，T3 终态拒收防环），`effectiveMessageIds` 传递闭包保谱系 |
@@ -39,7 +39,19 @@
 
 ## MVP 范围(已完成并验证)
 
-✅ compress / decompress 工具 · ✅ prune · ✅ mNNNNN 标签 · ✅ 配对保护 · ✅ 持久化与恢复 · ✅ 自然边界用量提示 · ✅ 幻觉标签双重防护（promptGuidelines/nudge 事前告知“勿在输出中包含 <acp-id>”+ message_end 事后剥离）
+✅ compress / decompress 工具 · ✅ prune · ✅ mNNNNN 标签 · ✅ 配对保护 · ✅ 持久化与恢复 · ✅ 自然边界用量提示 · ✅ 幻觉标签治理（详见下节：自描述命名 + 开头注入 + 窄剥离 + 注入号邻域探测提醒）
+
+## 幻觉标签治理（2026-12-02）
+
+**问题实证**（2026-11~12 多个 worker 会话）:"acp" 对模型是无意义缩写，且"每条消息都以同一标签结尾"是强重复模式，直接诱发输出端补全 `mNNNNN</acp-id>` 式幻觉；变体（`asq-id`/`acp_id`/`acp--id`/`acip-id`/…）层出不穷，且大部分逃过了旧剥离器（只认 `<acp-[a-z]+>`），永久污染 transcript。
+
+**用户裁定**：变体家族不枚举、不宽剥离（无法穷举且宽匹配易误伤正文），靠预防压低 + 精确探测提醒。三道防线：
+
+1. **预防**：标签改名 `<msg-ref>`（自描述，与工具文案里 refs/startId/endId 词汇一致）；从消息结尾移到开头（消除结尾补全诱因）；纯 toolCall 消息不注入、也不新建文本块（无中生有的块本身是异常模式），guidelines 同时向模型说明该规则，鼓励开工/转向时写简短正文
+2. **事前告知**：guidelines 与 nudge 文案明确 refs 只作为 compress/decompress 参数、禁止出现在正文
+3. **事后兑底**（message_end）：① 窄剥离——只剥本扩展注入的精确 `<msg-ref>` 标签（含紧邻裸 ref），名字私有零误伤；② 注入号邻域探测——正文出现 mNNNNN 且落在 K/K+1/K+2（K = 对齐行数，本消息下轮请求的注入号 = K+1；K = 生成时刚看到的最后一个标签，K+1 = 给自己"编"的号，K+2 = 自己号+1）→ 下一 turn 注入轻提醒（≥8 turn 间隔频控，瞬态不落盘）。窗口外（含合法讨论旧 ref）一律不碰
+
+已知残留：历史变体标签在旧消息里无法追溯清理（message_end 只处理新消息）；新变体不再枚举处理，靠预防压低。
 
 ## pi ≥0.99 兼容性修复(2026-09-30)
 
