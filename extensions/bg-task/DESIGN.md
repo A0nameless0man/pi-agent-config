@@ -172,6 +172,27 @@ bg-task 模型取消阻塞后,子代理 `task_start` 完就会返回,pi-subagent
 
 **pi-subagents 0.22.0 适配性确认(2026-10-24)**:0.22.0 重排了完成通知的批处理语义(smart 模式不再 30s 攒批、单个完成 ~200ms 即投、Esc 后 pending 完成会开新轮),但投递机制不变——仍经 `pi.sendMessage({deliverAs:"steer", triggerTurn:true})` → sendCustomMessage 流式分支 → core steeringQueue,不触发扩展 input 事件。本节缺口与修复在 0.22.0 下依然成立,无需改动。本节所述 "30s group debounce" 仅适用于 `group` join 模式的批次。
 
+### 5.6 跨会话消息与 join 的兼容性缺口及修复(2026-12-02,与 §5.5 同型)
+
+#### 5.6.1 缺口:incoming message 不唤醒 join
+
+pi-sessions 的跨会话消息(peer 会话消息/子代理报告/恢复报告)共用同一条投递路径:`TurnMessageDelivery.flush()` → `pi.sendMessage({deliverAs:"steer", triggerTurn:true})` → pi core `sendCustomMessage` 流式分支 → core steeringQueue——与 §5.5 的子代理完成通知完全同型,不触发扩展 input 事件。会话阻塞在 join 里时消息滞留;`timeout_ms=0` 的长 join 下,sender 侧(session_send_message 带 report_back 时同步等待)可被卡数小时。消息落在 join 注册前间隙同样丢失(不置任何标志)。
+
+实践影响边界与 §5.5 相同:idle 会话不受影响(`triggerTurn → _startRun` 照常开新轮);缺口仅在"同一会话阻塞在 join 中收到跨会话消息"时触发。多实验看护拓扑下主会话恰是长期 join 者,worker 用 report_back 汇报时命中。
+
+#### 5.6.2 修复:生产者 emit + bg-task 监听(两仓各半,零轮询)
+
+§5.5 的修复只依赖 pi-subagents 恰好已有的事件;本缺口无现成信号,需生产者侧补一个:
+
+- **pi-sessions fork**(`extensions/shared/turn-delivery.ts` + `session-messaging/install.ts`):`TurnMessageDelivery` 构造函数增加可选 `notify` 回调,`flush()` 成功投递后调用;installMessaging 传入 emit `pi-sessions:turn_message`(payload `{count, customTypes}`)。覆盖该投递路径的全部三种消息,且 held(compaction 期间)不误发——flush 成功才算投递。
+- **本扩展**(`index.ts`):监听该通道,`incomingMessagePending` 标志(与 `subagentSettledPending` 同构:间隙事件由 join 注册时消费、turn_start 清除),有 activeJoin 则以 reason `"incoming"` 立即唤醒;join 返回文本提示消息将在下一模型调用前送达。工具描述同步更新。
+
+**作用域正确性**:pi.events 每会话独立总线(§5.5.2),本 runner 收到的 turn_message 恰好是投递给本会话的消息。**解耦性**:`events.emit` 无监听者时为 no-op——任一侧未安装(未装 pi-sessions 或未装 bg-task)均无害;先到者唤醒 join、后到者仅置标志(turn_start 统一清除),双通道同窗不冲突。
+
+验证:`tests/incoming-message-wake.test.mjs` 5 用例(阻塞中唤醒、间隙 pending 消费、turn_start 清除、subagent 通道回归、默认超时路径不受影响),与 subagent-wake 10/10 全绿。两个测试文件的 PI_PKG 解析改为"全局 npm 安装 → 托管安装树(版本号降序)"——Windows 本机只有托管安装(全局骨架无 node_modules),原固定路径不可用。
+
+**pi-sessions 变更随 fork 同步**:该仓库为自维护 fork(git 跟踪 main),改动需 push 后各机 `pi update git:github.com/A0nameless0man/pi-sessions`(或包目录 git pull)生效;本地测试跑 `npx vitest run test/shared.turn-delivery.test.ts`(devDeps 需先 `npm install`)。
+
 ## 6. API 缺口核实结果(2026-09-30)
 
 1. **注入/唤起 API 已确认**:`pi.sendMessage({customType, content, display, details}, {triggerTurn: true, deliverAs})`(extensions/types.d.ts:1208-1211)→ `AgentSession.sendCustomMessage`,idle+triggerTurn 即"开新轮"。join 主方案下仅兑底路由需要它;settle 守卫用 `agent_before_settle` + BoundaryResult(entries+continue)。
@@ -194,7 +215,7 @@ bg-task 模型取消阻塞后,子代理 `task_start` 完就会返回,pi-subagent
 
 - alert 消息只携带短结论 + paths,大材料永远落文件;探针原始输出只留在沙箱内、被监视进程日志永不进入模型上下文(注入边界,结构性保证而非纪律约束)。
 - 分层(推荐):js 任务脚本以调度/编排为主;复杂检查逻辑在 write 生成的 bash check 脚本中,可独立手工执行。
-- join 静置期间零 provider request;输入入队(steer/followUp)即退 join;本会话名下顶层子代理完成(subagents:completed/failed)同样即退 join(§5.5)。
+- join 静置期间零 provider request;输入入队(steer/followUp)即退 join;本会话名下顶层子代理完成(subagents:completed/failed)与跨会话消息投递(pi-sessions:turn_message,§5.6)同样即退 join(§5.5)。
 - join 期间 /agents 显示 running;完成通知仅在子代理真正收尾后发出,且 join 中的会话能被该通知唤醒(§5.5)。
 - settle 守卫 veto ≤3 次,拒绝后任务重挂主会话路由兜底。
 - 30min abort 已由全局配置 `subagentHangEscalationMinutes: 0` 解除(§7-4);join 静默无时长上限,5min 节流 hang 警告噪音为已接受代价(仅 ui.notify/ledger,不影响执行)。

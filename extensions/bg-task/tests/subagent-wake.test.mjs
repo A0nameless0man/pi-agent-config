@@ -22,9 +22,30 @@ import { createRequire } from "node:module";
 
 // --- 加载被测模块:jiti 直接转译 index.ts,sandbox-host.js 换成 stub
 //    (runTaskSandbox no-op → 任务记录保持 running;persistTaskRecord no-op);
-//    typebox 与 jiti 均从 pi 安装树解析(bg-task 生产环境同样由 pi 的 jiti 装载) ---
+//    typebox 与 jiti 均从 pi 安装树解析(bg-task 生产环境同样由 pi 的 jiti 装载)
+//    PI_PKG 解析顺序:全局 npm 安装 → 本机 pi 托管安装(新版本优先)——
+//    两类安装形态并存,Windows 本机只有托管安装(全局骨架无 node_modules) ---
 
-const PI_PKG = path.join("C:/Users/hugua/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/package.json");
+import { readdirSync, existsSync } from "node:fs";
+const PI_INSTALL_ROOT = "C:/Users/hugua/.pi/agent/install/releases";
+function resolvePiPkg() {
+    const candidates = [
+        path.join("C:/Users/hugua/AppData/Roaming/npm/node_modules/@earendil-works/pi-coding-agent/package.json"),
+        ...readdirSync(PI_INSTALL_ROOT)
+            .filter((d) => existsSync(path.join(PI_INSTALL_ROOT, d, "node_modules/@earendil-works/pi-coding-agent/package.json")))
+            .sort()
+            .reverse()
+            .map((d) => path.join(PI_INSTALL_ROOT, d, "node_modules/@earendil-works/pi-coding-agent/package.json")),
+    ];
+    for (const c of candidates) {
+        try {
+            createRequire(c).resolve("jiti");
+            return c;
+        } catch { /* 该安装无 jiti(如空壳全局包),试下一个 */ }
+    }
+    throw new Error("no pi-coding-agent install with jiti found");
+}
+const PI_PKG = resolvePiPkg();
 const { createJiti } = createRequire(PI_PKG)("jiti");
 
 const stubDir = mkdtempSync(path.join(tmpdir(), "bgtask-test-"));

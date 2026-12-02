@@ -113,6 +113,10 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
     // 与 inputPendingSince 同构:事件可能落在 join 注册前的间隙(此时无 join 可唤),
     // 标志由 join 注册时消费,turn_start 清除
     let subagentSettledPending = false;
+    // 本 turn 内已有跨会话 turn 消息投递(pi-sessions:turn_message —— peer 会话消息、
+    // 子代理报告、恢复报告共用 TurnMessageDelivery 一条投递路径)——与上两个标志同构:
+    // 事件可能落在 join 注册前的间隙,标志由 join 注册时消费,turn_start 清除(§5.6)
+    let incomingMessagePending = false;
 
     function ensureSession(ctx: ExtensionContext): Map<string, TaskRecord> {
         const sid = ctx.sessionManager.getSessionId();
@@ -216,6 +220,29 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
     }
     pi.events.on("subagents:completed", wakeOnSubagentSettled);
     pi.events.on("subagents:failed", wakeOnSubagentSettled);
+
+    // -----------------------------------------------------------------------
+    // 事件:跨会话消息投递唤醒 join
+    //
+    // 与 §5.5 同型的兼容性缺口(2026-12-02):pi-sessions 的 incoming message
+    // (peer 会话消息/子代理报告/恢复报告)投递走 TurnMessageDelivery →
+    // pi.sendMessage({deliverAs:"steer"}) → sendCustomMessage 流式分支 → core
+    // steeringQueue,同样不触发扩展 input 事件。会话阻塞在 join 里时消息滞留,
+    // timeout_ms=0 的长 join 下 sender(report_back 时同步等待)可被卡数小时。
+    // 修复分两半:pi-sessions fork 在 TurnMessageDelivery.flush 成功后 emit
+    // pi-sessions:turn_message(生产者侧信号,零轮询);本扩展监听并唤醒 join。
+    // pi.events 每会话独立总线,作用域正确性同 §5.5.2。events.emit 无监听者时
+    // 为 no-op,任一侧未安装都无害。
+    // -----------------------------------------------------------------------
+    function wakeOnTurnMessage(): void {
+        incomingMessagePending = true;
+        if (activeJoin) {
+            const j = activeJoin;
+            activeJoin = undefined;
+            j.resolve("incoming");
+        }
+    }
+    pi.events.on("pi-sessions:turn_message", wakeOnTurnMessage);
 
     function drainAlerts(record: TaskRecord, minSev: Sev): AlertItem[] {
         const keep: AlertItem[] = [];
@@ -428,7 +455,7 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
         namespace,
         description:
             "事件驱动阻塞等待本会话的后台任务(静默期零 provider request)。返回条件:任一监控任务产生 ≥min_sev 告警 / 任一监控任务到达终态 / " +
-            "本会话有新输入入队(steer/followUp,立即让路) / 本会话名下后台子代理完成(subagent,通知在下一模型调用前送达) / " +
+            "本会话有新输入入队(steer/followUp)或跨会话消息投递(peer 消息/子代理报告,立即让路) / 本会话名下后台子代理完成(subagent,通知在下一模型调用前送达) / " +
             "timeout_ms 到期(0=不限,默认 0)。返回携带送达的告警与任务状态摘要。" +
             "名下有存活任务时应以 join 等待,而不是结束回合。",
         parameters: Type.Object({
@@ -473,6 +500,14 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
                     details: { reason: "subagent", alerts: [] },
                 };
             }
+            // 同理消费跨会话消息标志:消息已 steer 进 core 队列但滞留到下一模型调用边界
+            if (incomingMessagePending) {
+                incomingMessagePending = false;
+                return {
+                    content: [{ type: "text", text: formatJoinResult("incoming", [], tasks) }],
+                    details: { reason: "incoming", alerts: [] },
+                };
+            }
             const wakeReason = await new Promise<string>((resolve) => {
                 const wait: JoinWait = { watched, minSev, resolve, startedAt: Date.now() };
                 activeJoin = wait;
@@ -509,6 +544,9 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
         if (reason === "subagent") {
             lines.push("a background subagent of this session settled; its completion notification is queued and arrives at the next model call — handle it before rejoining.");
         }
+        if (reason === "incoming") {
+            lines.push("a cross-session message (peer session message or subagent report) was delivered; it is queued and arrives at the next model call — handle it before rejoining.");
+        }
         if (alerts.length) {
             lines.push(`alerts (${alerts.length}):`);
             for (const a of alerts) {
@@ -516,7 +554,7 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
                 if (a.paths?.length) lines.push(`    paths: ${a.paths.join(", ")}`);
             }
         } else {
-            lines.push("no alerts (pending below min_sev or reason was input/subagent/timeout/terminal)");
+            lines.push("no alerts (pending below min_sev or reason was input/subagent/incoming/timeout/terminal)");
         }
         lines.push("tasks:");
         for (const t of tasks.values()) {
@@ -544,6 +582,7 @@ export default function bgTaskExtension(pi: ExtensionAPI) {
     pi.on("turn_start", () => {
         inputPendingSince = undefined;
         subagentSettledPending = false;
+        incomingMessagePending = false;
     });
 
     pi.on("tool_execution_end", () => {
