@@ -407,6 +407,11 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **根因**:`AUX`、`NUL`、`CON`、`PRN`、`COM1`…是 Win32 保留设备名,**带扩展名也算**(`aux.rs`、`nul.txt`)。MSYS 工具(ls/cat/cp)与 Python 能正常读写该文件,cmd `dir` 也列得出来,但 git.exe 把它当设备、`git add`/`hash-object` 报 `No such file or directory`,PowerShell 相对路径也找不到——现象与“文件不存在”一致但文件明明在,极易误判为锁/杀软/属性问题。
 
 **必须**:新建文件/模块名避开这些词(含带扩展名形式);已命名的用改名 + 语言内的路径映射(如 Rust `#[path = "kyoku_aux.rs"] pub mod aux;`)而不是改全部引用。`git add` 报 No such file 但 `ls` 看得见文件时,先查文件名是否保留名。
+#### 陷阱 9:`git -C <路径>` 指向非仓库目录时静默上溯到外层仓库(2026-12-01 实测)
+
+**根因**:`git -C <dir> <cmd>` 在 `<dir>` 不是 git 仓库(空目录、子模块尚未 init)时不报错,而是向上找到最近的外层仓库执行。实测:引导 worktree 时 `git -C $WT/Thirdparty/nanoflann remote set-url origin <nanoflann url>` 用 `;` 接在失败的 `submodule update` 之后无条件执行,子模块目录当时是空目录,git 上溯到 worktree,改写的是**共享的主仓库** `.git/config`(worktree 的 config 是共享的),随后主工作区 `git fetch origin` 把 nanoflann 的 5 个分支和 34 个标签拉进了主仓库;且当时自己没识别出来,误报为“未知工具干的”。
+
+**必须**:(1) 改写 git 配置类命令(`remote set-url/add`、`config`、`tag -d`、`update-ref`)前先验证目标确是预期仓库——`[ "$(git -C <dir> rev-parse --show-toplevel)" = "<预期路径>" ] && git -C <dir> ...`,或者改用 `git config --file <仓库>/.git/config`(路径不存在直接报错,不会上溯);(2) 子模块操作链用 `&&` 串联,失败即停,不用 `;` 无条件跑后续命令;(3) 操作后用 `git -C <预期仓库> remote -v`/`config --get` 回读确认。适用条件:任何带 `-C`/`cd` 的 git 写操作;例外:纯只读命令(`status`/`log`)上溯无害。
 
 ---
 
@@ -621,7 +626,7 @@ Co-Authored-By: DeepSeek-V4 (deepseek/deepseek-v4) <noreply+deepseek-v4@deepseek
 - **viking_read** — 读取指定 URI（abstract/overview/read 分级加载）
 - **viking_browse** — 浏览目录结构，列出子条目
 - **viking_remember** — 存一条事实到当前会话，commit 时自动抽取
-- **viking_forget** — 按 URI 或检索删除记忆
+- **viking_forget** — 按 URI 删除记忆。**只许配精确 `uri`，禁止 `query` 模式**（用户指定）：query 按语义相似度删最强匹配、不看调用者真正想删哪条，2026-11-28 一个子代理用它删临时记忆，结果删掉了既有项目实体且不可恢复（记忆库无回收站、无备份）。要删先 `viking_search` 拿精确 URI 并核对路径；给子代理的 prompt 若允许删记忆，必须写明此限制
 - **viking_add_resource** — 从 URL 导入外部资源，自动解析索引
 - **viking_archive_expand** — 展开归档会话查看原始对话
 - **`/viking`** 命令 — 状态查看；`/viking commit` 手动提交
