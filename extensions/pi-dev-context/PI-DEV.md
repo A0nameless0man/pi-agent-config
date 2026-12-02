@@ -90,8 +90,9 @@ ssh <host> 'ZKEY=$(sed -n 1p /tmp/.pi-sync-keys); OVK=$(sed -n 2p /tmp/.pi-sync-
   已随 bocha 扩展废弃
 - **gitignored 的本地配置文件**（team.json / openviking-config.json / auth.json）：openviking 相关两个由 install.sh `--ov-endpoint/--ov-key` 直接生成（toolsOnly 形态 + ovcli.conf），其余冷启动后需单独分发
 - **OpenViking 双扩展共存**：官方扩展（`extensions/openviking/`，git 跟踪）负责 recall/捕获/commit，读 `~/.openviking/ovcli.conf`；openviking-memory 走 toolsOnly（仅 memwrite/memimport），读 `openviking-config.json`。旧机器升级后需手动补 `~/.openviking/ovcli.conf`（install.sh 只在冷启动时生成）
-- Windows 无 tmux：pi-sessions 需 `sessions.subagents.enable:false`（本地 settings.json 覆盖，
-  不进模板）；Linux 机器全功能
+- **pi-sessions subagents 全局禁用**（`sessions.subagents.enable:false`，已写入模板，2026-12-02）：
+  其 subagent 工具集（`subagent_launch`/`subagent_send`/`subagent_cancel`/`subagent_list`/`submit_task_report`）
+  与 @tintinweb/pi-subagents 的 `Agent`/`get_subagent_result`/`steer_subagent` 职责重叠，两套并存易让模型混淆调用对象。原政策为 Windows 本地覆盖（无 tmux），现按用户指示全部机器统一禁用；恢复则删模板该键并各机 refresh
 - **auto-title 不 pin 模型**（去掉 `sessions.autoTitle.model`，用当前会话模型）：pin 一个
   端点挂掉/余额不足的模型时，解析期不失败而请求期失败，标题会静默停更。反过来，zhipu 机器上
   若当前会话模型是 glm-5.3\*，需临时 pin（zai 格式发 `thinking:{type:disabled}` 被该系拒为 1210）

@@ -15,5 +15,6 @@
   "followUpMode": "all",
   "defaultTools": ["+codemode"],
   "extensions": ["-extensions/codegraph/index.ts"],
+  "sessions": { "subagents": { "enable": false } },
   "showCacheMissNotices": true
 }
