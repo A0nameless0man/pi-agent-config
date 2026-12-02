@@ -312,6 +312,8 @@ pgrep -f some_pattern
 # 同理：pgrep -f pattern | xargs kill 也会误杀 — pgrep 本身就在 wrapper 里运行，
 # pattern 会匹配 wrapper 的 cmdline，wrapper PID 会出现在 pgrep 输出中。
 # 必须配合 comm 过滤（见方案 5），或其他绕开 -f 的方案（见方案 1-4）。
+# 只做存在性判断的 pgrep -f 同样会自匹配（结果恒非空）：ssh 远程命令里的模式字面量
+# 也在 bash -c 的 argv 中。模式里写一个字符类（如 formal_a3[7]）即可避开。
 ```
 
 **替代方案（按推荐度排序）**：
@@ -399,6 +401,12 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **根因**:pi 的 bash 工具经 `bash -c "..."` 执行,`ssh host "cmd1 \$(subcmd); echo \$var"` 里的双引号不阻止**本地** shell 先展开 `$(...)`——远程主机的路径/命令(nvidia-smi、/mnt/... 等)在本地不存在,展开结果恒空,探针拿到空壳输出。且失败是静默的:空串解析为 0,下游逻辑若对 0 不敏感则监控永远空转(v1 误报、v2 静默 2h 空转,教训同一根源)。
 
 **必须**:远程展开的 `$(...)`/`$var` 一律多转义一层——JS 模板字符串写 `\\$(...)`,bash 工具直写写 `\\$(...)`;本地展开为字面 `\$(...)`,由远端 bash 展开。**探针必须带有效性哨兵**:输出缺关键字段(如 GPU 读数段)立即报警而非继续累计。验证手段:先手工跑一次探针命令,确认拿到真实数据再挂监控。
+
+#### 陷阱 8:文件名撞上 Windows 保留设备名(2026-11-30 实测)
+
+**根因**:`AUX`、`NUL`、`CON`、`PRN`、`COM1`…是 Win32 保留设备名,**带扩展名也算**(`aux.rs`、`nul.txt`)。MSYS 工具(ls/cat/cp)与 Python 能正常读写该文件,cmd `dir` 也列得出来,但 git.exe 把它当设备、`git add`/`hash-object` 报 `No such file or directory`,PowerShell 相对路径也找不到——现象与“文件不存在”一致但文件明明在,极易误判为锁/杀软/属性问题。
+
+**必须**:新建文件/模块名避开这些词(含带扩展名形式);已命名的用改名 + 语言内的路径映射(如 Rust `#[path = "kyoku_aux.rs"] pub mod aux;`)而不是改全部引用。`git add` 报 No such file 但 `ls` 看得见文件时,先查文件名是否保留名。
 
 ---
 
