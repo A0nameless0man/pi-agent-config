@@ -26,6 +26,9 @@ extensions/openviking-memory/openviking-session-map.json
 npm/
 git/
 bin/fd.exe
+# rg/fd 静态二进制按机器本地分发(正规途径是 apt/choco 安装;且 Windows 侧 bin/ 放 Linux ELF 会劫持同名命令解析),不入库
+bin/rg
+bin/fd
 # pi 自身安装产物(安装器生成的 PATH shim 与 releases),机器本地,不入库
 bin/pi*
 install/

@@ -384,6 +384,8 @@ cargo build --release 2>&1 | tee /tmp/build.log
 
 失败后先 `grep` 日志文件定位报错,再决定是否重跑;完整输出不受工具截断影响。注意 `cmd | tee` 默认返回 tee 的退出码,必须配合 `set -o pipefail` 或 `${PIPESTATUS[0]}` 判断原命令成败,否则失败的命令会被误判为成功。
 
+同族陷阱(2026-12-03 iRail-ros2 PR #198 审查实证,脚本已按此修):`{ cmd1; a=$?; cmd2; b=$?; } | tee log` 的花括号组是管道左侧命令,bash 把它放进子 shell 执行,`a/b` 的赋值留在子 shell,父 shell 读到的还是初值——退出码比较看似全过,结论却是错的。要同时留日志并在父 shell 拿真实退出码:每条单独 `cmd | tee -a log; a=${PIPESTATUS[0]}`(`${PIPESTATUS[0]}` 必须紧接管道的下一句读),或把退出码落盘再读回;不要在 `| tee` 左侧的组里给后面要用的变量赋值。
+
 #### 陷阱 5:heredoc 内反斜杠字面量被折叠(Windows 路由层,2026-10-16 实测)
 
 **根因**:bash 工具经 Windows 层路由时,`<<'EOF'` heredoc 正文中的 `\\` 会被折叠成 `\`——即便用了引号包裹的 EOF(理论上应禁止展开)。含反斜杠字面量的 Python/正则代码直接报错(`'\\'` 变 `'\'` 引发 unterminated string;`r"\\("` 变 `r"\("` 引发 unbalanced parenthesis),且报错位置迷惑。
@@ -412,6 +414,12 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **根因**:`git -C <dir> <cmd>` 在 `<dir>` 不是 git 仓库(空目录、子模块尚未 init)时不报错,而是向上找到最近的外层仓库执行。实测:引导 worktree 时 `git -C $WT/Thirdparty/nanoflann remote set-url origin <nanoflann url>` 用 `;` 接在失败的 `submodule update` 之后无条件执行,子模块目录当时是空目录,git 上溯到 worktree,改写的是**共享的主仓库** `.git/config`(worktree 的 config 是共享的),随后主工作区 `git fetch origin` 把 nanoflann 的 5 个分支和 34 个标签拉进了主仓库;且当时自己没识别出来,误报为“未知工具干的”。
 
 **必须**:(1) 改写 git 配置类命令(`remote set-url/add`、`config`、`tag -d`、`update-ref`)前先验证目标确是预期仓库——`[ "$(git -C <dir> rev-parse --show-toplevel)" = "<预期路径>" ] && git -C <dir> ...`,或者改用 `git config --file <仓库>/.git/config`(路径不存在直接报错,不会上溯);(2) 子模块操作链用 `&&` 串联,失败即停,不用 `;` 无条件跑后续命令;(3) 操作后用 `git -C <预期仓库> remote -v`/`config --get` 回读确认。适用条件:任何带 `-C`/`cd` 的 git 写操作;例外:纯只读命令(`status`/`log`)上溯无害。
+
+#### 陷阱 10:`find /`、`grep -r /` 之类全盘搜索在 WSL2 机器上跑数小时(2026-12-03 实测)
+
+**根因**:WSL2 把 `/mnt/c`(Windows C 盘,drvfs/9p,近百万文件)、`/mnt/h`(virtiofs 移动盘,近 TB)、`/mnt/wsl*`、`/proc`、`/sys` 都挂在根下;一次 `find / -name x` 或 `grep -r x /` 会对这些文件系统逐文件 stat,单次毫秒级、总量百万级,再叠加各 worktree `.pixi/envs/default` 的十几万文件,整条命令要跑数小时。`| head -5` 救不了:匹配不足 5 条时 `head` 要等 `find` 跑完。实测一个 worker 的 `find / -name "iekf.hpp"` 挂了 5 小时(27 次工具调用零产出),直到用户手动结束。非 WSL 机器全盘扫同样浪费,只是没有 drvfs/virtiofs 这种逐文件开销放大。
+
+**必须**:(1) 内容搜索一律优先 `rg`(ripgrep),文件名搜索优先 `fd`——比 `grep -r`/`find` 快数量级,`rg` 默认跳过二进制和隐藏文件、尊重 .gitignore;系统没有就装(Debian/Ubuntu `sudo apt install -y ripgrep fd-find`,apt 的 fd 二进制名为 `fdfind`,需软链成 `fd`;Windows `choco install ripgrep`),不要退回 `grep -r`;(2) 即便用 rg/fd,搜索范围也永远限定到具体目录(worktree 根、包目录),排除 `build*/ install*/ .pixi/ log/`,如 `rg x <项目根> -g '!build*'`;需要跨 worktree 找文件时限定到项目的 worktree 父目录(如 `<项目>/.worktree/`),不要从 `/` 起扫;(3) 查系统头文件用 `locate`、`pkg-config`、`compile_commands.json` 或 pixi 环境的 include 目录,不要扫盘;(4) 给子代理的 prompt 要写明本条,并要求搜索/遍历命令带 `timeout`——子代理一次无超时 bash 调用会阻塞整个任务,外层只能看到"运行中"。例外:目录范围明确的小范围只读搜索(如单个包目录)无此问题。另:勿把 Linux ELF 二进制拷进 Windows 侧 `~/.pi/agent/bin/`——Git Bash 对无扩展名文件的解析会让 `which`/`command -v`/执行全部指向 ELF,同名 exe 被劫持后直接 Exec format error(2026-12-03 实测)。
 
 ---
 
