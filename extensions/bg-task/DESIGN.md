@@ -1,6 +1,7 @@
 # bg-task 后台任务通道 + watchdog 异步化 — 设计纪要
 
 - 日期:2026-09-30(讨论起于 pi 0.99.1 升级当日;同日重开宿主运行时选型并新增 §3.5)
+- 2026-12-03:对照 pi-background-tasks 2.6.12 的对比分析,补齐七项工程细节——§3.3 任务生命周期(session_shutdown 收尾)、§3.6 终态通知与渲染器、§3.7 告警送达语义、§3.8 status 有界读取、§3.9 失败摘要、§3.10 prompt 纪律、§3.11 footer 状态条
 - 状态:主体定稿待实现;§2-1 宿主运行时(bash/codemode/双栈)待用户定案;尚未写任何代码
 - 目标产物:`extensions/bg-task/`(新扩展)+ `skills/watchdog/scripts/watchdog.sh` 增加 `--emit jsonl` 传输模式
 
@@ -27,7 +28,7 @@
 | 工具 | 行为 |
 |---|---|
 | `bg_task_start <script> [--name n] [--steer-sev min_level] [--store json]` | 载荷为 js 任务脚本(CodemodeSandbox 执行,timeoutMs:Infinity,见 §3.5),立即返回 `task_id`。沙箱工具面见 §3.5(naming 见下) |
-| `bg_task_status [task_id]` | 无参列出全部任务及存活状态;带参拉取该任务 emit 缓冲(环形) |
+| `bg_task_status [task_id] [tail] [max_bytes]` | 无参列出全部任务及存活状态;带参拉取该任务的 emit 窗口(默认最近一端、16KiB 字节预算,见 §3.8)+ 未决告警 + result/error + 失败摘要(§3.9)+ 落盘路径 persisted |
 | `bg_task_send <task_id> <payload>` | 向任务投递消息(入任务收件箱,脚本经工具/回调收取;最小实现可砍) |
 | `bg_task_cancel <task_id>` | abort signal → 沙箱与工具调用感知 → 清理退出;超宽限期强制销毁沙箱 |
 | `bg_task_join [--timeout N] [--sev min] [--ids ...]` | 事件驱动阻塞等待,详见 §5.3 |
@@ -49,13 +50,14 @@
 - **载荷纪律**:alert 的 `msg` 只放短结论;大材料一律落文件,`paths[]` 给路径,由 agent 按需读取——与现有 watchdog `report` 材料包契约同构。
 - **注入边界(安全关键)**:只有监视脚本自己输出的结构化行才允许进 steer;被监视进程的日志输出永远只落盘,绝不直接进对话。日志是敌性输入,不守住这条边界,监视对象就能借日志内容向 agent 注入指令。
 
-### 3.3 持久性(2026-09-30 定案简化)
+### 3.3 持久性与生命周期(2026-09-30 定案简化;2026-12-03 补 activation 生命周期)
 
 业务假设:pi 运行足够可靠,agent 不会突然死亡(用户明确)——不为 pi 进程崩溃/重启做工程:
 
 - 无 re-attach、无 PID 文件、无 ALERT 文件兜底(原 bash guest 机制随单栈定案取消)。
 - 任务 store 持久化到状态目录,仅为排查与手动重跑提供便利,不做自动恢复;任务脚本按幂等监视器写法(参考模板提供),便于需要时重跑。
 - 被监视进程(实验本体)仍与 pi 无关:任务死了实验不死,重新 task_start 即可恢复监视。
+- **任务生命周期 = 扩展 activation 生命周期,reload 即取消**(2026-12-03)。任务脚本的 hooks 是捕获本扩展实例 `pi`/`ctx` 的闭包,`/reload` 或会话切换(new/resume/fork/quit)后它们全部 stale;而注册表挂在 `Symbol.for("bg-task:registry")` 上、同进程同 sessionId 的新实例会原样拿回旧记录——不收尾的话旧脚本继续跑(sh 子进程与 sleep 定时器照常存活)、下一次 `alert()` 在 hook 里撞 stale 断言,僵尸 running 记录还会被 settle 守卫与 join 当成存活任务。因此扩展注册 `session_shutdown` handler:置 `shuttingDown`(此后旧实例的任何注入/通知静默)→ 对本会话全部 running 任务走 `bg_task_cancel` 同一条 abort 路径 → 有界等待 settle(3s,codemode 的 stop() 是 fire-and-forget、正常毫秒级返回)→ 超时则用挂在记录上的沙箱引用强制 `close()`(为此 `runTaskSandbox` 把沙箱实例挂到 `record.sandbox`,不再只是局部变量)→ 未自然终态的记录标 `cancelled`、`errorText = session_shutdown:<reason>` 并持久化。`reason=reload` 时保留记录(新实例同 sessionId,`bg_task_status` 能看到"被 reload 取消");其余原因清掉该会话的注册表项。迟到的 settle 看到记录已是终态便不再改写。**watchdog 模板须知:长监视期间勿 `/reload`**,那等于取消全部监视(被监视的实验本身不受影响,重起任务即可恢复)。
 
 ### 3.5 js/codemode guest:技术可行性(2026-09-30 源码核实,同日定为唯一 guest 运行时)
 
@@ -91,6 +93,30 @@ const result = await sandbox.execute(scriptCode, { signal, store });
 定案(2026-09-30):codemode 单栈,watchdog 一并改写(§4),双栈权衡表降级为历史参考(解释了为何当初考虑保留 bash guest)。
 
 **对象返回值守卫(2026-10-05 追加)**:宿主 execute() 返回值以 JSON.stringify 跨界(host.js),Symbol 键与方法无法随行,而 prelude 用 defineProperty 安装全局(writable/configurable 均 false)脚本不可重赋值——故在脚本体前插入同作用域前奏(sandbox-host.ts `buildTaskScript`,worker 把脚本插值进 `(async (tools,console)=>{…})`),对六个返回对象的原语 emit/alert/sleep/sh/status/recv 做 const 遮蔽包装,结果上挂抛错的 Symbol.toPrimitive:String(res)/模板字符串化/拼接直接 TypeError。只遮蔽脚本未自行声明的同名标识符(声明名 regex 预扫描),不改既有脚本语义。动机:2026-10-04 一次 TTL 探测误用 res.stdout,四个监视点全部静默解析为空。
+
+### 3.6 终态通知与消息渲染器(2026-12-03)
+
+join 监控中的任务到达终态由 join 返回体送达(`details.terminal[]` 带终态摘要);**无 join 监控**时任务终态此前完全不可见——脚本崩溃、pi-codemode 加载失败这类 error 终态若没发过 alert,不在 join 里的 agent 永远不知道。现在 `onTerminal` 多一条分支:会话 idle 且无 join 监控该任务 → 发 `customType:"bg-task-terminal"` 消息(`details:{task_id,name,status,error,persisted,paths}`,正文含 guidance 行"终态已持久化,无需 bg_task_status 复核;材料在 paths");`error` 用 `triggerTurn:true` 唤醒新轮;`done` 与 `cancelled` 用 `triggerTurn:false` 仅展示(追加进会话,下一轮自然可见,不为"正常结束"烧一次模型请求;cancelled 只可能来自 agent 自己的 bg_task_cancel,它已知悉,session_shutdown 触发的取消在 shuttingDown 下不发)。mid-turn 到达的终态留到 `agent_settled` 兜底补发(与告警排水同一路径);显式 `bg_task_status` 查过终态即视为已送达,不再补发;与 §3.3 的 `shuttingDown` 互斥。`bg-task-alert` 与 `bg-task-terminal` 均注册 `registerMessageRenderer`:折叠时一行摘要按 sev/status 着色,展开看全文。
+
+### 3.7 告警注入的送达语义(2026-12-03)
+
+`drainAlerts` 在发送前就把告警移出 pending 并计入 deliveredAlerts,发送抛错即静默丢失且无重试。现在 `sendAlerts` 包 try/catch:失败则把已 drain 的告警按原序 prepend 回各自记录的 `pendingAlerts`、回退 `deliveredAlerts`,`setTimeout(...).unref()` 100ms 重试、最多 3 次;耗尽后 `console.error` 并累计 `deliveryFailed`(`bg_task_status` 的 `delivery_failed` 字段),告警本身仍留 pending 供 join 排出。注意 pi 1.7.0 的 `pi.sendMessage` 返回 void、异步失败由 pi 自己 emitError——扩展能兜住的只有同步抛出(stale ctx 断言等),重试主要针对这类情况。顺带修一个真实滞留 bug:idle 会话里落在 `INJECT_MIN_INTERVAL_MS` 限流窗口内的告警此前静默返回、无任何唤醒,会一直卡到 agent 下次主动 join;现在把注入排到窗口到期(unref 定时器,仍然事件驱动、无轮询)。
+
+### 3.8 bg_task_status 的有界读取(2026-12-03)
+
+emit 是模型自己写的脚本产出,单条 `emit(巨型 JSON)` 可达数 MB;此前按条数切(`slice(-20)`)会把整段推进上下文,`result` 按字符截还可能切开代理对。现在增 `tail`(默认 true 取最近,false 取最早)与 `max_bytes`(默认 16384,钳到 1024-51200)参数:emit 按字节预算序列化(预算按返回体的实际格式 `JSON.stringify(body, null, 1)` 计),单条超 2KiB 截中间并标 `truncated`,预算用完即停并报 `emits_omitted`(与环形缓冲溢出的 `emits_dropped` 区分);`result` 1500 字节、`alerts_pending` 最多 20 条且 msg 500 字节、`store` 2KiB 超限改为截断文本 + `store_truncated`;所有截断都回退到 UTF-8 序列边界(出沙箱数据的字节有界工具独立在 `bounded-text.ts`:末尾截断/尾部窗口/中间截断,sh 输出也改用它,顺带修掉逐 chunk 解码把跨 chunk 边界多字节字符切成 U+FFFD 的问题)。返回体加 `persisted`(终态记录落盘路径 `~/.pi/agent/.bg-task/<id>.json`)。
+
+### 3.9 失败任务的结构化摘要(2026-12-03)
+
+`record.errorText` 此前只有一个字符串——QuickJS 的报错经常只有一行 `ReferenceError: x is not defined`,没有脚本上下文、崩溃前的 console 输出、最后几条 emit、最后一次 sh。现在 `TaskRecord.failure = { kind: load|script|exception|cancelled, message, detail, script_head(前 400 字符), console_tail(崩溃前 console 最后 2KiB), last_emits(5 条,每条 512 字节有界), last_sh(最近一次 sh 的 cmd/exit_code/output_tail 500 字节), stack(QuickJS 栈含行号,1KiB) }`:load = pi-codemode 不可达,script = 脚本抛错或返回 !ok,exception = 宿主/沙箱异常(bridge 断裂、超时、worker 崩溃),cancelled = 主动取消(session_shutdown 触发的在 message/errorText 里标注原因)。`bg_task_status` 输出该结构,`persistTaskRecord` 一并落盘;脚本原稿挂到 `record.script` 仅供取 `script_head`,不整段落盘。
+
+### 3.10 工具的 promptSnippet / promptGuidelines(2026-12-03)
+
+description 只在模型考虑调用某工具时可见,而"名下有存活任务时以 join 等待而不是结束回合""join 返回 subagent/incoming 时先处理再 rejoin""alert 的 msg 只放短结论 + paths""终态已持久化,不要 status 复核"这类纪律应该在系统提示里常驻。五个工具都加 `promptSnippet`(Available tools 段一行),`bg_task_start`/`bg_task_join` 各加 5 条 `promptGuidelines`(pi 渲染进系统提示的 Guidelines 段),description 瘦身到参数与返回语义;原 description 里已表达的纪律迁入 guidelines,不丢信息。动机是 §7-3 的教训:flash 档模型无视逐字指令自由发挥,纪律放对位置能降低这类风险。
+
+### 3.11 footer 状态条(2026-12-03)
+
+watchdog 长 join(可达数小时)时用户在 TUI 里此前看不到任何"有 N 个任务在跑、M 条告警待处理"的信号。现在 `updateStatus(ctx)` 经 `ctx.ui.setStatus("bg-task", ...)` 显示 `bg-task N running · M alerts · <sev> <最近告警 code>`,在 start/alert/terminal/join 排水/turn_start/agent_settled 事件驱动刷新,无 running 且无待处理告警时清除;`!ctx.hasUI`(headless)跳过。**不学 pi-background-tasks 的 1 秒 setInterval**——本扩展所有状态变化都经事件回调,事件驱动刷新即可。
 
 ## 4. watchdog 重定位(2026-09-30 定案:改写为 bg-task 消费者,bash 引擎退役)
 
@@ -221,7 +247,12 @@ pi-sessions 的跨会话消息(peer 会话消息/子代理报告/恢复报告)�
 - 30min abort 已由全局配置 `subagentHangEscalationMinutes: 0` 解除(§7-4);join 静默无时长上限,5min 节流 hang 警告噪音为已接受代价(仅 ui.notify/ledger,不影响执行)。
 - 任务沙箱崩溃/超内存不影响扩展与其它任务(每任务独立沙箱)。
 - task_cancel 后沙箱与工具调用可感知退出,无泄漏的任务句柄/定时器。
+- session_shutdown(reload/new/resume/fork/quit)即取消本会话全部任务:reload 后新实例的 bg_task_status 看到 `cancelled` + `session_shutdown:reload`,守卫与 join 不再把僵尸记录当成存活(§3.3)。
+- 无 join 监控的 error/cancelled 终态必达 agent(立即或 agent_settled 兜底),done 仅展示;终态已持久化且 persisted 路径随通知/join/status 给出(§3.6/§3.8)。
+- bg_task_status 返回体按字节有界(默认 16KiB emit 窗口),截断不产生 U+FFFD;status/alert 通知在限流窗口内不滞留(§3.7/§3.8)。
 - watchdog 参考脚本在 Windows 与 Linux 行为一致(可移植性目标)。
+
+测试布局(2026-12-03):`tests/harness.mjs` 公共装载器(jiti 转译 index.ts,sandbox-host.js 换成可注入的 stub),各 `*.test.mjs` 一文件一进程;`sandbox-host.test.mjs` 不走 stub、用真实 pi-codemode 沙箱验证失败摘要/取消/sh 输出(USERPROFILE/HOME 指向临时目录,不写真实状态目录)。运行:`node --test "extensions/bg-task/tests/*.test.mjs"`(Node 24 下目录参数不被识别,需 glob)。
 
 ## 9. 30min 机制实证测试(2026-09-30 完成,预测应验)
 

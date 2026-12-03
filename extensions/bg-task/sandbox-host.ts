@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { serializeBounded, truncateUtf8End, truncateUtf8Middle, utf8Tail } from "./bounded-text.js";
 
 // ---------------------------------------------------------------------------
 // 最小类型声明(避免在编译期依赖 pi-codemode 的解析路径)
@@ -37,7 +38,8 @@ interface SandResultOk {
 }
 interface SandResultFail {
     ok: false;
-    error: { message?: string; kind?: string } | string;
+    /** 与 pi-codemode Execution 的错误形状对齐:kind = script|sandbox|timeout|aborted;script 错误带 name/stack */
+    error: { message?: string; kind?: string; name?: string; stack?: string } | string;
     output: { type: string; text?: string; data?: string }[];
 }
 type SandResult = SandResultOk | SandResultFail;
@@ -57,6 +59,41 @@ type SandSandboxCtor = new (options: {
     memoryLimitBytes?: number;
 }) => SandSandbox;
 
+/** 最近一次 sh 探针的结果摘要(失败摘要用;完整输出只留在沙箱内)。 */
+export interface LastShResult {
+    cmd: string;
+    exit_code: number | null;
+    timed_out?: boolean;
+    output_tail: string;
+}
+
+/**
+ * 失败分类:load = pi-codemode 不可达;script = 脚本抛错/返回 !ok;
+ * exception = 宿主/沙箱异常(bridge 断裂、超时、worker 崩溃);cancelled = 主动取消。
+ */
+export type FailureKind = "load" | "script" | "exception" | "cancelled";
+
+/**
+ * 失败任务的结构化摘要。QuickJS 的报错经常只有一行 "script failed" 或
+ * "ReferenceError: x is not defined",没有脚本上下文、崩溃前的 console 输出、
+ * 最后几条 emit——模型排查自己写的调度脚本时只能靠猜。各字段都有界。
+ */
+export interface FailureSummary {
+    kind: FailureKind;
+    message: string;
+    /** 原始错误名(ReferenceError)或 codemode 错误种类(sandbox/timeout/aborted)。 */
+    detail?: string;
+    /** 脚本源码前 400 字符 */
+    script_head?: string;
+    /** 崩溃前 console 输出的最后 2KiB */
+    console_tail?: string;
+    /** 最后 5 条 emit */
+    last_emits?: unknown[];
+    last_sh?: LastShResult;
+    /** QuickJS 栈(含行号),截到 1KiB */
+    stack?: string;
+}
+
 interface TaskRecordLike {
     id: string;
     name?: string;
@@ -69,6 +106,16 @@ interface TaskRecordLike {
     cancelRequested?: boolean;
     resultText?: string;
     errorText?: string;
+    /** 任务脚本原稿(失败摘要取 script_head 用;不整段落盘) */
+    script?: string;
+    /** emit 环形缓冲的引用(失败摘要取 last_emits 用) */
+    emit?: { ts: number; data: unknown }[];
+    /** 当前沙箱实例:runTaskSandbox 运行期间非空,供 session_shutdown 超时强制销毁 */
+    sandbox?: { close?(): void | Promise<void> };
+    /** 非 undefined 表示取消由 session_shutdown 触发(index.ts 写入),errorText 据此标注原因 */
+    shutdownReason?: string;
+    lastSh?: LastShResult;
+    failure?: FailureSummary;
 }
 
 export interface TaskHostDeps {
@@ -180,6 +227,7 @@ function loadCodemode() {
 const SH_DEFAULT_TIMEOUT_MS = 10 * 60_000; // 单次探针默认 10min(与既有 watchdog 短轮询纪律同源)
 const SH_MAX_TIMEOUT_MS = 30 * 60_000;
 const SH_OUTPUT_CAP = 256 * 1024; // 256KB,超限保留头尾
+const LAST_SH_TAIL_BYTES = 500; // 失败摘要里 last_sh.output_tail 的预算
 const SLEEP_MAX_MS = 60 * 60_000;
 
 // ---------------------------------------------------------------------------
@@ -231,16 +279,17 @@ function resolveShell(): string {
     return "bash";
 }
 
-function truncateMiddle(buf: string[], cap: number): { output: string; truncated: boolean } {
-    const full = buf.join("");
-    if (full.length <= cap) return { output: full, truncated: false };
-    const head = Math.floor(cap * 0.7);
-    const tail = cap - head;
-    return { output: full.slice(0, head) + `\n... [truncated ${full.length - cap} chars] ...\n` + full.slice(-tail), truncated: true };
+/** 按字节头尾截断,不切断 UTF-8 序列。 */
+function truncateMiddle(buf: Buffer[], cap: number): { output: string; truncated: boolean } {
+    // 先 concat 再解码:逐 chunk toString 会把跨 chunk 边界的多字节字符切成 U+FFFD
+    const r = truncateUtf8Middle(Buffer.concat(buf).toString("utf-8"), cap);
+    return { output: r.text, truncated: r.truncated };
 }
 
+type ShResult = { exit_code: number | null; output: string; truncated: boolean; timed_out?: boolean };
+
 /** sh 探针:spawn bash -c,abort/超时杀进程,输出截断。 */
-function runSh(record: TaskRecordLike, cmd: string, opts: { cwd?: string; timeout_ms?: number }, signal: AbortSignal): Promise<{ exit_code: number | null; output: string; truncated: boolean; timed_out?: boolean }> {
+function runSh(record: TaskRecordLike, cmd: string, opts: { cwd?: string; timeout_ms?: number }, signal: AbortSignal): Promise<ShResult> {
     return new Promise((resolve) => {
         const timeout = Math.min(Math.max(opts.timeout_ms ?? SH_DEFAULT_TIMEOUT_MS, 1000), SH_MAX_TIMEOUT_MS);
         let child: ReturnType<typeof spawn>;
@@ -257,20 +306,24 @@ function runSh(record: TaskRecordLike, cmd: string, opts: { cwd?: string; timeou
         const chunks: Buffer[] = [];
         let size = 0;
         let settled = false;
-        const finish = (r: { exit_code: number | null; output: string; truncated: boolean; timed_out?: boolean }) => {
+        // aborted = 任务被取消:结果为空壳,不作为 last_sh 留痕(排错时它只会误导)
+        const finish = (r: ShResult, aborted = false) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
             signal.removeEventListener("abort", onAbort);
+            if (!aborted) {
+                record.lastSh = { cmd: truncateUtf8End(cmd, 200), exit_code: r.exit_code, timed_out: r.timed_out, output_tail: utf8Tail(r.output, LAST_SH_TAIL_BYTES) };
+            }
             resolve(r);
         };
         const onAbort = () => {
             try { child.kill("SIGKILL"); } catch { /* already dead */ }
-            finish({ exit_code: null, output: "", truncated: false });
+            finish({ exit_code: null, output: "", truncated: false }, true);
         };
         const timer = setTimeout(() => {
             try { child.kill("SIGKILL"); } catch { /* already dead */ }
-            finish({ exit_code: null, ...truncateMiddle(chunks.map((c) => c.toString("utf-8")), SH_OUTPUT_CAP), timed_out: true });
+            finish({ exit_code: null, ...truncateMiddle(chunks, SH_OUTPUT_CAP), timed_out: true });
         }, timeout);
         signal.addEventListener("abort", onAbort, { once: true });
         child.stdout?.on("data", (d: Buffer) => {
@@ -280,7 +333,7 @@ function runSh(record: TaskRecordLike, cmd: string, opts: { cwd?: string; timeou
             if (size < SH_OUTPUT_CAP * 2) { chunks.push(d); size += d.length; }
         });
         child.on("error", (err) => finish({ exit_code: null, output: `spawn error: ${err.message}`, truncated: false }));
-        child.on("close", (code) => finish({ exit_code: code, ...truncateMiddle(chunks.map((c) => c.toString("utf-8")), SH_OUTPUT_CAP) }));
+        child.on("close", (code) => finish({ exit_code: code, ...truncateMiddle(chunks, SH_OUTPUT_CAP) }));
     });
 }
 
@@ -300,8 +353,11 @@ export async function runTaskSandbox(
     deps: TaskHostDeps,
 ): Promise<void> {
     let sandbox: SandSandbox | undefined;
+    let loaded = false;
+    record.script = script;
     try {
         const { CodemodeSandbox } = await loadCodemode();
+        loaded = true;
         // 通道原语注册为 globals:脚本内裸调用(await emit(...)/await alert({...})/await sleep(ms)/...),
         // 不占 tools.* 命名也不入 result.calls —— 它们是宿主通道而非 pi 工具
         const primitives: SandTool[] = [
@@ -384,52 +440,118 @@ export async function runTaskSandbox(
             },
         ];
         sandbox = new CodemodeSandbox({ globals: primitives, timeoutMs: Infinity });
+        // 挂到 record:session_shutdown 有界等待超时后据此强制销毁(index.ts 侧),
+        // 否则沙箱只是本函数的局部变量、只能在 finally 里 close
+        record.sandbox = sandbox;
         const result = await sandbox.execute(buildTaskScript(script), { signal: record.abort.signal, store: record.store });
+        if (record.status !== "running") {
+            // 迟到的 settle:index.ts 的 shutdown 收尾已把记录定为终态(强制销毁路径),
+            // 这里的结果不能再改写它
+            return;
+        }
         const textOf = (output: { type: string; text?: string }[]) =>
             output
                 .filter((i) => i.type === "text" && typeof i.text === "string")
                 .map((i) => i.text as string)
-                .join("\n")
-                .slice(0, 4000);
+                .join("\n");
         if (result.ok) {
             // storeWrites 是写入日志格式 {set:{k:v},delete:[k]},需应用而非直接展开
             const writes = result.storeWrites as { set?: Record<string, unknown>; delete?: string[] } | undefined;
             if (writes?.set) Object.assign(record.store, writes.set);
             if (Array.isArray(writes?.delete)) for (const k of writes.delete) delete record.store[k];
-            const txt = textOf(result.output);
+            const txt = truncateUtf8End(textOf(result.output), RESULT_TEXT_CAP_BYTES);
             // return 值不在 output items 里(text()/console 才是);无文本输出时序列化 return 值
             let valueText = "";
             if (result.value !== undefined) {
                 try { valueText = JSON.stringify(result.value) ?? String(result.value); } catch { valueText = String(result.value); }
             }
-            record.resultText = txt || (valueText ? valueText.slice(0, 4000) : "(no output)");
+            record.resultText = txt || (valueText ? truncateUtf8End(valueText, RESULT_TEXT_CAP_BYTES) : "(no output)");
             record.status = "done";
             deps.onTerminal(record, "done");
         } else {
-            record.errorText = typeof result.error === "string" ? result.error : result.error?.message || "script failed";
-            record.resultText = textOf(result.output);
+            const err = typeof result.error === "string" ? { message: result.error } : result.error ?? {};
+            const kind: FailureKind = record.cancelRequested ? "cancelled" : err.kind === "script" ? "script" : "exception";
+            // 脚本错误把错误名并进 message("ReferenceError: x is not defined"),detail 记错误名或 codemode 错误种类
+            const message = err.kind === "script" && err.name && !err.message?.startsWith(err.name) ? `${err.name}: ${err.message || ""}` : err.message || "script failed";
+            record.failure = buildFailure(record, kind, message, {
+                detail: err.kind === "script" ? err.name : err.kind,
+                stack: err.stack,
+                consoleText: textOf(result.output),
+            });
+            record.errorText = failureMessage(record, record.failure.message);
+            record.resultText = truncateUtf8End(textOf(result.output), RESULT_TEXT_CAP_BYTES);
             record.status = record.cancelRequested ? "cancelled" : "error";
             deps.onTerminal(record, record.cancelRequested ? "cancelled" : "error");
         }
     } catch (err) {
-        record.errorText = err instanceof Error ? err.message : String(err);
+        if (record.status !== "running") return;
+        const message = err instanceof Error ? err.message : String(err);
+        // codemode 尚未加载成功 = 运行时定位/导入失败,与脚本本身的错分开计
+        const kind: FailureKind = record.cancelRequested ? "cancelled" : loaded ? "exception" : "load";
+        record.failure = buildFailure(record, kind, message);
+        record.errorText = failureMessage(record, message);
         record.resultText = record.resultText ?? "";
         record.status = record.cancelRequested ? "cancelled" : "error";
         deps.onTerminal(record, record.cancelRequested ? "cancelled" : "error");
     } finally {
         // execute 已 settle 的沙箱仍持有 worker;close 释放(容错:旧版本可能没有 close)
-        try { sandbox?.close?.(); } catch { /* best-effort */ }
+        record.sandbox = undefined;
+        try {
+            void Promise.resolve(sandbox?.close?.()).catch(() => undefined);
+        } catch {
+            /* best-effort */
+        }
     }
+}
+
+const RESULT_TEXT_CAP_BYTES = 4000;
+const FAILURE_SCRIPT_HEAD_CHARS = 400;
+const FAILURE_CONSOLE_TAIL_BYTES = 2048;
+const FAILURE_STACK_CHARS = 1000;
+const FAILURE_LAST_EMITS = 5;
+const FAILURE_LAST_EMIT_BYTES = 512;
+
+/** 取消由 session_shutdown 触发时,errorText 标注真实原因而非沙箱的 "Execution aborted"。 */
+function failureMessage(record: TaskRecordLike, raw: string): string {
+    return record.shutdownReason ? `session_shutdown:${record.shutdownReason}` : raw;
+}
+
+/** 组装结构化失败摘要(所有字段有界)。 */
+function buildFailure(
+    record: TaskRecordLike,
+    kind: FailureKind,
+    message: string,
+    extra: { detail?: string; stack?: string; consoleText?: string } = {},
+): FailureSummary {
+    const summary: FailureSummary = { kind, message: record.shutdownReason ? `cancelled by session_shutdown:${record.shutdownReason} (${message})` : message };
+    if (extra.detail) summary.detail = truncateUtf8End(extra.detail, 200);
+    if (record.script) summary.script_head = record.script.slice(0, FAILURE_SCRIPT_HEAD_CHARS);
+    if (extra.consoleText) summary.console_tail = utf8Tail(extra.consoleText, FAILURE_CONSOLE_TAIL_BYTES);
+    if (record.emit?.length) {
+        summary.last_emits = record.emit.slice(-FAILURE_LAST_EMITS).map((e) => {
+            const b = serializeBounded(e.data, FAILURE_LAST_EMIT_BYTES);
+            return b.truncated ? { ts: e.ts, data: b.text, truncated: true } : { ts: e.ts, data: e.data };
+        });
+    }
+    if (record.lastSh) summary.last_sh = record.lastSh;
+    if (extra.stack) summary.stack = truncateUtf8End(extra.stack, FAILURE_STACK_CHARS);
+    return summary;
 }
 
 // ---------------------------------------------------------------------------
 // 终态持久化(仅为排查与手动重跑;不做自动恢复 —— DESIGN §3.3)
 // ---------------------------------------------------------------------------
 
+const RECORDS_DIR = path.join(os.homedir(), ".pi", "agent", ".bg-task");
+
+/** 终态记录落盘路径:bg_task_status 以 persisted 字段回给模型,省掉一次 status 复核。 */
+export function taskRecordPath(id: string): string {
+    return path.join(RECORDS_DIR, `${id}.json`);
+}
+
 export function persistTaskRecord(record: TaskRecordLike): void {
     try {
-        const dir = path.join(os.homedir(), ".pi", "agent", ".bg-task");
-        fs.mkdirSync(dir, { recursive: true });
+        fs.mkdirSync(RECORDS_DIR, { recursive: true });
         const slim = {
             id: record.id,
             name: record.name,
@@ -439,7 +561,8 @@ export function persistTaskRecord(record: TaskRecordLike): void {
             store: record.store,
             resultText: (record.resultText ?? "").slice(0, 2000),
             errorText: record.errorText,
+            failure: record.failure,
         };
-        fs.writeFileSync(path.join(dir, `${record.id}.json`), JSON.stringify(slim, null, 1));
+        fs.writeFileSync(taskRecordPath(record.id), JSON.stringify(slim, null, 1));
     } catch { /* 持久化失败不影响任务本身 */ }
 }
