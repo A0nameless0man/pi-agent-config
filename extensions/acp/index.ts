@@ -51,6 +51,10 @@
  * 彻底消除闭合标签的输出端补全诱因。注入是每请求对 deep copy 就地做的,旧格式不落盘、
  * 换版即全量切换;窄剥离正则同时覆盖新旧两种形态(旧形态仅防御存量 transcript 的历史回声)。
  *
+ * 纯回声静默替换(2026-12-03,用户裁定):message_end 剥离后整块只剩裸 ref 或为空时,
+ * 直接清空且不触发邻域提醒——纯回声消息零内容价值,提醒是纯噪音;提醒只留给回声
+ * 混入真实正文的块(那里模型才需要被纠偏)。
+ *
  * 设计文档:C:\Users\hugua\project-codes\experiment\opencode-acp\PORT_TO_PI_DESIGN.md
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -901,11 +905,17 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	});
 
 	// ---- message_end: 幻觉防护(用户裁定 2026-12-02:变体家族不枚举、不宽剥离,易误伤)----
-	// ① 窄剥离:只剥本扩展注入的精确 <msg-ref> 标签(含紧邻裸 ref)——名字私有,零误伤;
-	// ② 注入号邻域探测:正文出现 mNNNNN 且落在 K/K+1/K+2(K = 对齐行数;pi 在 message_end
+	// ① 窄剥离:只剥本扩展注入的精确 msg-ref 标签(含紧邻裸 ref)——名字私有,零误伤;
+	// ② 纯回声静默替换(用户裁定 2026-12-03):剥离后整块只剩裸 ref 或为空——零内容价值,
+	//    直接清空且不触发提醒;提醒只留给"回声混在真实正文里"的块(那里 ref 是内容的一
+	//    部分,模型才需要被纠偏);
+	// ③ 注入号邻域探测:正文出现 mNNNNN 且落在 K/K+1/K+2(K = 对齐行数;pi 在 message_end
 	//    时消息尚未入库,故本消息下轮请求的注入号 = K+1)。K = 生成时刚看到的最后一个标签
 	//    (实证中主要的回声形态),K+1 = 给自己"编"的号,K+2 = 自己号+1。窗口外(含正文里
 	//    合法讨论旧 ref)一律不碰。变体(asq-id/acp_id/…)靠预防压低,不检测不剥离。
+	// 注:纯回声清空只针对混排块外的独立回声块;若同一消息还有其他非空文本块,清空后
+	//    该块留空串(与标签剥离产生空块的行为一致,provider 已容忍)。
+	const PURE_REF_RE = /^(\s*m\d{1,5})+\s*$/;
 	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const msg = event.message as any;
@@ -916,9 +926,11 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		const k = getAlignmentRows(ctx).length; // 本消息尚未入库,注入号 = k+1
 		const newC = c.map((b: any) => {
 			if (b?.type !== "text" || typeof b.text !== "string") return b;
-			const t = stripEchoedRefTags(b.text);
+			const t0 = stripEchoedRefTags(b.text);
+			const silentEcho = !t0.trim() || PURE_REF_RE.test(t0);
+			const t = silentEcho ? "" : t0;
 			if (t !== b.text) changed = true;
-			if (!echoedRef) {
+			if (!echoedRef && !silentEcho) {
 				for (const m of b.text.matchAll(/\bm\d{4,5}\b/g)) {  // 扫原文:剥离会吃掉紧邻裸 ref,别让回声证据消失
 					const n = parseInt(m[0].slice(1), 10);
 					if (n >= k && n <= k + 2) {
