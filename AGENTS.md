@@ -421,6 +421,18 @@ cargo build --release 2>&1 | tee /tmp/build.log
 
 **必须**:(1) 内容搜索一律优先 `rg`(ripgrep),文件名搜索优先 `fd`——比 `grep -r`/`find` 快数量级,`rg` 默认跳过二进制和隐藏文件、尊重 .gitignore;系统没有就装(Debian/Ubuntu `sudo apt install -y ripgrep fd-find`,apt 的 fd 二进制名为 `fdfind`,需软链成 `fd`;Windows `choco install ripgrep`),不要退回 `grep -r`;(2) 即便用 rg/fd,搜索范围也永远限定到具体目录(worktree 根、包目录),排除 `build*/ install*/ .pixi/ log/`,如 `rg x <项目根> -g '!build*'`;需要跨 worktree 找文件时限定到项目的 worktree 父目录(如 `<项目>/.worktree/`),不要从 `/` 起扫;(3) 查系统头文件用 `locate`、`pkg-config`、`compile_commands.json` 或 pixi 环境的 include 目录,不要扫盘;(4) 给子代理的 prompt 要写明本条,并要求搜索/遍历命令带 `timeout`——子代理一次无超时 bash 调用会阻塞整个任务,外层只能看到"运行中"。例外:目录范围明确的小范围只读搜索(如单个包目录)无此问题。另:勿把 Linux ELF 二进制拷进 Windows 侧 `~/.pi/agent/bin/`——Git Bash 对无扩展名文件的解析会让 `which`/`command -v`/执行全部指向 ELF,同名 exe 被劫持后直接 Exec format error(2026-12-03 实测)。
 
+#### 陷阱 11:bash 工具调用不带 timeout + Windows 的 `python3` 是 Store 占位程序(2026-12-04 实测)
+
+**根因**:两个失误叠加。(a) 命令里写了「`python3 - <<EOF ... || python.exe - <<EOF2`」式兜底,这台 Windows 上 `python3` 命中的是 Microsoft Store 的占位别名(`WindowsApps\python3.exe`),它不读 stdin 也不退出,永远挂着;(b) 那次 bash 工具调用没给 `timeout` 参数,工具层不会替我掐掉,一条本该 1 秒的脚本改写挂了 6 小时 45 分钟,直到用户手动中止。
+
+**必须**:(1) bash 工具调用一律显式给 `timeout`(短命令 20~60 s,长命令按预期时长留余量)。2026-12-06 起 `extensions/bash-default-timeout` 会给未显式传 timeout 的 bash 调用注入 30s 默认值兜底(经 tool_call 事件改参,显式传值不受影响),但 30s 只是安全网不是上限:预计超过 30s 的命令(构建/测试/安装/长 sleep)仍必须显式给足 timeout,否则会被默认值中途掐掉;(2) 本机一律用绝对路径 `C:\\Python313\\python.exe`(或先 `command -v python3` 确认它不是 `WindowsApps` 下的占位程序),不写 `python3`/`python` 兜底链;(3) 改文件优先用 `edit` 工具,不要用 heredoc 塞 python 做文本改写(陷阱 5 的同一教训:heredoc 里的转义与占位程序都是坑)。
+
+#### 陷阱 12:bash 工具里 `$'\r'` 这类含裸控制字符的参数在 Windows 路由层被剥空,grep 拿到空模式匹配所有行(2026-12-04 实测)
+
+**根因**:在 Windows 本机的 bash 工具里执行 `grep -c $'\r$' file` 或 `git show :f | grep -c $'\r'` 想数 CR,`$'\r'` 经 bash → Windows argv 转换时裸 CR 被剥掉,grep 实际拿到的模式是空串(或只剩 `$`),于是每一行都匹配——输出恰好等于文件总行数,看起来像"全文件 CRLF"。实测据此差点把两个 LF 的 .sh 误判成 CRLF,转头去找不存在的换行问题(`git ls-files --eol` 显示 `i/lf w/lf` 才发现是探针假的)。
+
+**必须**:判断行尾/CR 一律用不经 argv 传控制字符的方法:`git ls-files --eol <path>`(看 `i/lf w/crlf` 列,索引与工作区各自的真实行尾)、`grep -c -P '\x0d'`、`tr -cd '\r' < file | wc -c`、`od -c file | head`、`file file`;`$'\r'` 写法只在 Linux 机器的 bash 工具里可信。数出来的值恰好等于总行数,就是空模式在骗人:先怀疑探针,再怀疑文件。
+
 ---
 
 ## 文件编辑
