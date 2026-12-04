@@ -47,6 +47,10 @@
  * + 注入号邻域探测(K/K+1/K+2,K = 对齐行数,本消息下轮请求的注入号 = K+1)→ 下一 turn
  * 轻提醒。变体家族(asq-id/acp_id/…)按用户裁定不枚举不剥离(无法穷举且宽匹配易误伤)。
  *
+ * 标签格式演进(2026-12-03,用户指定):配对式改为自闭合属性式(单标签内嵌 id 属性)——
+ * 彻底消除闭合标签的输出端补全诱因。注入是每请求对 deep copy 就地做的,旧格式不落盘、
+ * 换版即全量切换;窄剥离正则同时覆盖新旧两种形态(旧形态仅防御存量 transcript 的历史回声)。
+ *
  * 设计文档:C:\Users\hugua\project-codes\experiment\opencode-acp\PORT_TO_PI_DESIGN.md
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -56,8 +60,11 @@ import { Type } from "typebox";
 const STATE_TYPE = "acp-state"; // pi.appendEntry 的 customType(不参与 LLM 上下文)
 const REF_PREFIX = "m";
 const REF_WIDTH = 5;
-const ID_TAG_OPEN = `<msg-ref>`;
-const ID_TAG_CLOSE = `</msg-ref>`;
+// 2026-12-03:配对式 <msg-ref>mNNNNN</msg-ref> 改为自闭合属性式 <msg-ref id=mNNNNN/>。
+// 动机:配对式仍保留 </msg-ref> 结尾形态,模型输出端存在"补全闭合标签"的残余诱因;
+// 自闭合单标签彻底消除闭合标签模式,且 id 属性让 ref 与标签浑然一体(剥离更简单)。
+const ID_TAG_PREFIX = `<msg-ref id=`;
+const ID_TAG_SUFFIX = `/>`;
 const REF_RE = /^m(\d{1,5})$/;
 const BLOCK_REF_RE = /^b(\d+)$/;
 
@@ -344,7 +351,7 @@ function entryMessage(entry: any): any {
 	return entry?.message ?? entry?.data ?? undefined;
 }
 
-/** 给一条消息的开头插入 msg-ref 标签(就地修改 deep copy)。
+/** 给一条消息的开头插入 msg-ref 标签(自闭合属性式 <msg-ref id=mNNNNN/>,就地修改 deep copy)。
  *  位置在开头而非结尾:结尾注入让"每条消息都以 </tag> 收尾"成为强模式,模型输出端
  *  会模式补全出结尾标签流(2026-11 实证的主要幻觉形态);开头注入没有结尾补全诱因,
  *  没有 text block(纯 toolCall 消息,agentic 会话里占多数)就不注入、也不新建块
@@ -356,13 +363,13 @@ function injectIdTag(msg: any, ref: string): void {
 	const c = msg.content;
 	if (typeof c === "string") {
 		if (!c.trim()) return;
-		const tag = `${ID_TAG_OPEN}${ref}${ID_TAG_CLOSE}`;
+		const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
 		msg.content = tag + (c.startsWith("\n") ? c : "\n" + c);
 	} else if (Array.isArray(c)) {
 		// 插进第一个非空 text block(跳过 thinking 等非文本块);没有就不注入
 		for (const b of c) {
 			if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
-				const tag = `${ID_TAG_OPEN}${ref}${ID_TAG_CLOSE}`;
+				const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
 				b.text = tag + (b.text.startsWith("\n") ? b.text : "\n" + b.text);
 				return;
 			}
@@ -464,10 +471,10 @@ function nudgeText(tokens: number, limits: AcpLimits, hint = ""): string {
 	return (
 		`[context-prune] Context check-in: ${tokens.toLocaleString()} tokens (${((tokens / limits.window) * 100).toFixed(1)}% of ${limits.window.toLocaleString()}). ` +
 		`Usage is above the ~${limits.soft.toLocaleString()} working band. When current work reaches a stopping point, ` +
-		`use \`compress\` (mNNNNN refs from <msg-ref> tags as startId/endId) to summarize completed ranges ` +
+		`use \`compress\` (mNNNNN ids from <msg-ref id=mNNNNN/> tags as startId/endId) to summarize completed ranges ` +
 		`and free ~${need.toLocaleString()} tokens, bringing usage toward ~${limits.target.toLocaleString()}. ` +
 		`If everything is genuinely still in active use, continue and compress later. ` +
-		`Do not echo <msg-ref> tags in your output — they are system-injected markers, not content.` +
+		`Do not echo <msg-ref id=.../> tags in your output — they are system-injected markers, not content.` +
 		hint
 	);
 }
@@ -1009,7 +1016,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		label: "Compress Context",
 		description:
 			"Compress one or more conversation ranges into summaries. Each range needs startId/endId " +
-			"(the mNNNNN refs shown in the <msg-ref> tag at the start of each message) and a `summary` you write that replaces all content in the range. " +
+			"(the mNNNNN ids shown in the <msg-ref id=mNNNNN/> tag at the start of each message) and a `summary` you write that replaces all content in the range. " +
 			"Keep only essential details: conclusions, file paths, decisions, exact values. The summary replaces the " +
 			"original messages in future context — write it as if the team needs to continue from it. Batch multiple " +
 			"non-overlapping ranges in one call. Never compress the last few messages (still in active use). " +
@@ -1019,7 +1026,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		promptGuidelines: [
 			"Use compress to summarize COMPLETED conversation ranges (concluded topics, verbose exploration, " +
 				"repetitive tool output) into concise summaries, freeing context. Specify boundaries with the mNNNNN " +
-				"refs from <msg-ref> tags and write a complete technical summary.",
+				"ids from <msg-ref id=mNNNNN/> tags and write a complete technical summary.",
 			"When old compress blocks accumulate, distill them: compress with startId/endId as block refs (bN..bM) " +
 				"replaces several old summaries with one higher-tier summary.",
 			// 模型把 ref 写进正文会污染 transcript 且用户看不见(标签只在请求时注入),
@@ -1027,7 +1034,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			// 不给"正文可引用裸 mNNNNN"的许可——那正是回声探测要拦的模式。同时向模型说明
 			// "无正文不注入"规则,把机制转化为行为引导:开工/转向时写简短正文,消息才有
 			// 可寻址的标签,后续 compress 也有更好的摘要素材
-			"<msg-ref> tags at the start of each message are system-injected markers — do not include them in your output. " +
+			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers — do not include them in your output. " +
 				"Refs exist only as compress/decompress parameters: never put mNNNNN ids, tag-like markers, or invented ids in your reply text. " +
 				"Messages with no text of your own carry no ref tag — so briefly state your intent before starting a piece of " +
 				"work or exploration, and state findings, results, or decisions when completing or pivoting; " +
@@ -1038,7 +1045,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				Type.Object({
 					topic: Type.Optional(Type.String({ description: "Short label (3-5 words) for this range" })),
 					startId: Type.String({
-						description: "Start ref: mNNNNN (message, from the <msg-ref> tag) or bN (block id, for tier distillation)",
+						description: "Start ref: mNNNNN (message, from the <msg-ref id=mNNNNN/> tag) or bN (block id, for tier distillation)",
 					}),
 					endId: Type.String({
 						description: "End ref (inclusive): mNNNNN or bN. Must match startId's kind.",
@@ -1079,7 +1086,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				const startIdx = refToIndex(item.startId);
 				const endIdx = refToIndex(item.endId);
 				if (startIdx === null || endIdx === null) {
-					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (copy mNNNNN from <msg-ref> tags)`);
+					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (copy mNNNNN from <msg-ref id=mNNNNN/> tags)`);
 					continue;
 				}
 				if (startIdx >= rows.length || endIdx >= rows.length) {
@@ -1370,10 +1377,14 @@ export default function acpExtension(pi: ExtensionAPI): void {
 }
 
 // ============ 幻觉标签窄剥离(message_end 兜底①) ============
-// 只剥本扩展注入的精确标签名 <msg-ref>(配对/未配对/带属性/紧邻裸 ref 一起删):
+// 只剥本扩展注入的精确标签名 msg-ref(自闭合 id 属性式、旧配对式、未配对/带属性/
+// 紧邻裸 ref 一起删;ref 内嵌于被匹配 span,整段吞掉不残留):
 // 名字是本扩展私有的,正文不可能合法包含,零误伤。用户裁定(2026-12-02):不做变体
 // 家族枚举(asp-id/acp_id/… 无法穷举,宽匹配易误伤),残余变体靠预防压低
 // (自描述名 + 开头注入 + guidelines),检测改走注入号邻域探测 + 轻提醒(兜底②)。
+// (?:\s[^<>]*)?> 同时覆盖 id 属性形态与无属性形态:自闭合的 '/' 落在 [^<>] 内,
+// 一条正则新旧通吃;旧形态保留仅防御存量 transcript 的历史回声(注入不落盘,新请求
+// 全量新格式,模型已看不到旧形态)。
 const ECHO_TAG_RE_SRC = "(?:m\\d{1,5}\\s*)?</?msg-ref(?:\\s[^<>]*)?>(?:\\s*m\\d{1,5})?";
 
 function containsEchoedRefTag(text: string): boolean {
