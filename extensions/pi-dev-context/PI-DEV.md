@@ -44,7 +44,7 @@ Windows（改模板/加 skill/插件源码）
 - packages 新增（如 `npm:pi-sessions`）要写进 `settings.json.example` 的 packages 数组，
   各机 pull + refresh 后 pi 启动时自动安装（或手动 `pi install npm:<pkg>`）
 - **`pi-sessions` 已改为自维护 fork**：`git:github.com/A0nameless0man/pi-sessions`（原 `npm:pi-sessions`）。
-  fork 上 4 个补丁 commit（2026-12-02 rebase 到上游 fac65d6，Pi 1.7.0 基线，五机同步完毕）：①② 标题输入文本化+遵循 ACP 压缩状态+失败请求落盘、默认标题 prompt 要求使用对话语言；③ broker client socket + 重连定时器 `unref()`——
+  fork 上 4 个补丁 commit（2026-12-05 rebase 到上游 d07d8dd/pi-sessions 0.25.0，Pi 1.8.0 基线；五机 checkout 暂留 f055a3a 旧基线，待 pi 1.8 升级后统一跟进）：①② 标题输入文本化+遵循 ACP 压缩状态+失败请求落盘、默认标题 prompt 要求使用对话语言；③ broker client socket + 重连定时器 `unref()`——
   `-p/--no-session` 无会话生命周期，onSessionShutdown 的 disconnect() 永不触发，
   ref'd pipe socket 会让 node 进程永不退出（Windows 实测 `pi -p` 打印回复后挂死）；
   ④ TurnMessageDelivery flush 成功后 emit `pi-sessions:turn_message`（bg-task join 唤醒，
