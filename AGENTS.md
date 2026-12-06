@@ -185,6 +185,10 @@ graph TD
 - 调查本应由后台代理负责查看的信息
 - 接管已委派给后台代理的任务
 
+#### 跨会话资源协调（内存脆弱作业）
+
+同一台机器上常有多个 pi 会话并行（`session_list` 可见）。**默认**各会话互不知情；若本会话要跑内存脆弱的长作业——典型是经 9p/drvfs 读大文件且不能断点续跑的进程（WSL 16 GB 机器上的 lio_offline 回放：9p 读要 order-4 连续页，内存一紧就 ENOMEM 丢分片，OOM killer 又专挑最大的进程杀）——**必须**在起跑前 `session_list` 找出同机其他用户会话并 `session_send_message` 告知：作业性质、预计时长、对其他会话的要求（不起编译/不起 >N GB 作业的窗口）。收到方的承诺不能替代自己的门控：起跑门控仍要同时看 cc1plus 数与 MemAvailable，运行期间用 bg-task 看护可用内存并在低水位告警；给子代理的 brief 同样写明内存上限与"禁止并行起多条全量运行"。2026-12-04 实证：建图会话凭估算在 22:00 放行另一会话编译（-j3），22:46 OOM 杀掉了已跑 4 小时、91% 的回放，重试脚本清空 run 目录后 4 次重试耗尽，整包从头再来。
+
 ---
 
 ## 第三方扩展私有 fork 约定（用户指定）
@@ -414,6 +418,18 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **根因**:`git -C <dir> <cmd>` 在 `<dir>` 不是 git 仓库(空目录、子模块尚未 init)时不报错,而是向上找到最近的外层仓库执行。实测:引导 worktree 时 `git -C $WT/Thirdparty/nanoflann remote set-url origin <nanoflann url>` 用 `;` 接在失败的 `submodule update` 之后无条件执行,子模块目录当时是空目录,git 上溯到 worktree,改写的是**共享的主仓库** `.git/config`(worktree 的 config 是共享的),随后主工作区 `git fetch origin` 把 nanoflann 的 5 个分支和 34 个标签拉进了主仓库;且当时自己没识别出来,误报为“未知工具干的”。
 
 **必须**:(1) 改写 git 配置类命令(`remote set-url/add`、`config`、`tag -d`、`update-ref`)前先验证目标确是预期仓库——`[ "$(git -C <dir> rev-parse --show-toplevel)" = "<预期路径>" ] && git -C <dir> ...`,或者改用 `git config --file <仓库>/.git/config`(路径不存在直接报错,不会上溯);(2) 子模块操作链用 `&&` 串联,失败即停,不用 `;` 无条件跑后续命令;(3) 操作后用 `git -C <预期仓库> remote -v`/`config --get` 回读确认。适用条件:任何带 `-C`/`cd` 的 git 写操作;例外:纯只读命令(`status`/`log`)上溯无害。
+
+#### 陷阱 10:修改正在被运行中 bash 进程执行的脚本(2026-12-04 实证)
+
+**根因**:bash 不是一次读完脚本再执行,而是按需读取并记住文件偏移;函数体在调用前已整体解析,但函数返回后下一条顶层语句要从**记住的字节偏移**继续读。脚本在运行期间被编辑(哪怕只在开头加一行注释),后续顶层语句就会从错位处读入半截命令——轻则语法错误退出,重则漏掉收尾标记行。实测:`run_map.sh` 的 `run_stage replay` 跑了 80 min,期间给脚本加了环境变量支持,阶段函数返回后的 `RUN_MAP_EXIT rc=0` 标记行就可能读错,上游脚本靠这行判断成败、会误判失败并删掉刚跑完的产物。
+
+**必须**:(1) 启动长任务前确认它跑的是哪份脚本,运行期间**不改这份文件**——要改就复制成新文件名(如 `run_map_snap.sh`)给后续运行用,旧文件保持字节不动;(2) 临时确需改动时先把插入/替换**精确还原**(字节级),确认 `md5sum` 与进程启动时一致后再改副本;(3) 同理适用于被 `tmux new-session "bash x.sh"`、`nohup`、`replay_with_remount.sh` 这类常驻进程引用的脚本链上的任何文件。
+
+#### 陷阱 11:生产流水线与 agent 共用同一个工作树源码(2026-12-04 实证)
+
+**根因**:Python 多进程 `spawn` 子进程在每个阶段切换时重新 import 主模块及其依赖,导入的是**工作树当下的文件**;agent 正在编辑的模块若短暂处于语法错误状态(半成品保存),spawn 就失败。实测 ihsX 建图 L1 期间 `occupancy.py` 第 1514 行半成品,一个 worker `SyntaxError`,差一点中断 7 小时的建图。
+
+**必须**:生产运行从已提交代码的快照导入(`git archive <commit> <包> | tar -x -C code_snapshot/<commit>`,启动器用 `MB_SRC` 指向它),不从 agent 正在改的工作树导入;给 agent 的要求:每次保存 .py 后立刻 `python -m py_compile`,不让文件停留在不可导入状态。
 
 #### 陷阱 10:`find /`、`grep -r /` 之类全盘搜索在 WSL2 机器上跑数小时(2026-12-03 实测)
 
