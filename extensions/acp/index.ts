@@ -43,9 +43,11 @@
  * </acp--id>/<acip-id>/<ac_p_id>)还逃过了旧剥离器(只认 <acp-[a-z]+>),永久污染 transcript。
  * 现为三道防线:① 自描述标签名 + 开头注入(消除结尾补全诱因;纯 toolCall 消息不注入
  * 不造块,并向模型说明该规则以鼓励简短陈述意图/结果);② guidelines 事前告知
- * (refs 只作工具参数,禁止出现在正文);③ message_end 兑底:精确名窄剥离(私有名零误伤)
- * + 注入号邻域探测(K/K+1/K+2,K = 对齐行数,本消息下轮请求的注入号 = K+1)→ 下一 turn
- * 轻提醒。变体家族(asq-id/acp_id/…)按用户裁定不枚举不剥离(无法穷举且宽匹配易误伤)。
+ * (refs 只作工具参数,禁止出现在正文);③ message_end 兜底:精确名窄剥离(私有名零误伤)。
+ * 注入号邻域探测 + 轻提醒已按用户裁定移除(2026-12-07):讲解/引用标签格式的合法正文
+ * (如本扩展的元讨论)与真幻觉在文本形态上不可区分,探测误伤(本会话实证:回复里讲解
+ * 机制时举的带数字示例被判为回声),且剥离使"违规证据"不可见,提醒从转录看无中生有。
+ * 变体家族(asq-id/acp_id/…)按用户裁定不枚举不剥离(无法穷举且宽匹配易误伤)。
  *
  * 标签格式演进(2026-12-03,用户指定):配对式改为自闭合属性式(单标签内嵌 id 属性)——
  * 彻底消除闭合标签的输出端补全诱因。注入是每请求对 deep copy 就地做的,旧格式不落盘、
@@ -83,13 +85,6 @@ const TARGET_RATIO = 0.18;
 const SOFT_LIMIT_RATIO = 0.25;
 const HARD_LIMIT_RATIO = 0.32;
 const FORCED_NUDGE_TURN_GAP = 8; // 硬限强制提示的最小 turn 间隔
-// 裸 ref 回声提醒:探测到输出含注入号邻域的 mNNNNN 后下一 turn 注入,间隔防骚扰
-const REF_ECHO_REMIND_TURN_GAP = 8;
-const REF_ECHO_REMINDER =
-	"[context-prune] Reminder: your previous reply contained message-ref ids (mNNNNN format). Those ids are " +
-	"system-injected markers for compress/decompress parameters only — the user cannot see them, and emitting " +
-	"them in reply text is transcript noise. Do not output refs, tag-like markers, or invented ids in your " +
-	"text; describe things in plain language instead.";
 const REPEAT_GROWTH_RATIO = 0.1; // 提示后未压缩:用量再涨 10% 才允许同边界重复提示
 
 function envInt(name: string, dflt: number): number {
@@ -146,8 +141,6 @@ interface NudgeState {
 	lastNudgeUsage: number; // 上次实际注入提示时的用量(频控基线,compress 成功后重置)
 	turnCounter: number; // 会话累计 turn 数(硬限间隔控制)
 	lastNudgeTurn: number; // 上次注入提示时的 turnCounter
-	refEchoPending: boolean; // 输出中出现注入号邻域的裸 mNNNNN,待下一 turn 注入轻提醒
-	lastRefEchoTurn: number; // 上次注入 ref 回声提醒的 turnCounter(频控)
 }
 
 interface SessionState {
@@ -178,8 +171,6 @@ function freshState(sessionId: string | null): SessionState {
 			lastNudgeUsage: 0,
 			turnCounter: 0,
 			lastNudgeTurn: 0,
-			refEchoPending: false,
-			lastRefEchoTurn: 0,
 		},
 	};
 }
@@ -244,8 +235,6 @@ function reviveState(data: any, sid: string): SessionState {
 			lastNudgeUsage: typeof n.lastNudgeUsage === "number" ? n.lastNudgeUsage : 0,
 			turnCounter: typeof n.turnCounter === "number" ? n.turnCounter : 0,
 			lastNudgeTurn: typeof n.lastNudgeTurn === "number" ? n.lastNudgeTurn : 0,
-			refEchoPending: n.refEchoPending === true,
-			lastRefEchoTurn: typeof n.lastRefEchoTurn === "number" ? n.lastRefEchoTurn : 0,
 		},
 		modelContextLimit: data?.modelContextLimit,
 	};
@@ -857,7 +846,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	});
 
 	// ---- 用量提示:自然边界标记(用户偏好:不要频繁 nudge,只在收尾点提示)----
-	// 三个边界:agent 一轮对话完全结束 / todo 工具调用完成 / 硬限兕底(长自治 run 不会 settled)。
+	// 三个边界:agent 一轮对话完全结束 / todo 工具调用完成 / 硬限兜底(长自治 run 不会 settled)。
 	// 标记 pending → 下一个 turn 的 context 事件里瞬态注入提示(不写入 session,不堆积)。
 	const markIfOverSoft = (state: SessionState, ctx: ExtensionContext, reason: NudgeState["reason"]): void => {
 		const usage = ctx.getContextUsage();
@@ -889,7 +878,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	pi.on("turn_end", async (_event, ctx) => {
 		const state = loadState(ctx);
 		state.nudge.turnCounter++;
-		// 硬限兕底:长自治 run(不 settled、无 todo)超硬限时强制标记,间隔 FORCED_NUDGE_TURN_GAP 防骚扰
+		// 硬限兜底:长自治 run(不 settled、无 todo)超硬限时强制标记,间隔 FORCED_NUDGE_TURN_GAP 防骚扰
 		const usage = ctx.getContextUsage();
 		const window = usage?.contextWindow ?? state.modelContextLimit ?? 0;
 		if (window > 0 && (usage?.tokens ?? 0) >= Math.min(HARD_LIMIT_TOKENS, Math.round(window * HARD_LIMIT_RATIO))) {
@@ -897,55 +886,39 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				state.nudge.pending = true;
 				state.nudge.reason = "forced-high-usage";
 				state.nudge.markedAtUsage = usage?.tokens ?? 0;
-				// 仅状态实际变化时持久化(turnCounter 重启后可能陈旧,但兕底间隔容忍这点偏差,
+				// 仅状态实际变化时持久化(turnCounter 重启后可能陈旧,但兜底间隔容忍这点偏差,
 				// 避免每 turn 写一条 acp-state entry 膨胀 session 文件)
 				saveState(state, pi);
 			}
 		}
 	});
 
-	// ---- message_end: 幻觉防护(用户裁定 2026-12-02:变体家族不枚举、不宽剥离,易误伤)----
+	// ---- message_end: 幻觉标签窄剥离(用户裁定 2026-12-02:变体家族不枚举、不宽剥离,易误伤)----
 	// ① 窄剥离:只剥本扩展注入的精确 msg-ref 标签(含紧邻裸 ref)——名字私有,零误伤;
+	//   反引号/围栏内的引用除外(code span 是"讲解标签格式"的合法引文,2026-12-07 实证:
+	//   元讨论会话里带具体 id 的示例被剥成空反引号,转录被无声损坏)。
 	// ② 纯回声静默替换(用户裁定 2026-12-03):剥离后整块只剩裸 ref 或为空——零内容价值,
-	//    直接清空且不触发提醒;提醒只留给"回声混在真实正文里"的块(那里 ref 是内容的一
-	//    部分,模型才需要被纠偏);
-	// ③ 注入号邻域探测:正文出现 mNNNNN 且落在 K/K+1/K+2(K = 对齐行数;pi 在 message_end
-	//    时消息尚未入库,故本消息下轮请求的注入号 = K+1)。K = 生成时刚看到的最后一个标签
-	//    (实证中主要的回声形态),K+1 = 给自己"编"的号,K+2 = 自己号+1。窗口外(含正文里
-	//    合法讨论旧 ref)一律不碰。变体(asq-id/acp_id/…)靠预防压低,不检测不剥离。
+	//    直接清空。
+	// 注入号邻域探测 + 轻提醒已按用户裁定移除(2026-12-07):合法引用与真幻觉在文本形态上
+	// 不可区分(实证:讲解本扩展的回复被判回声),且剥离后证据不可见,提醒看似无中生有;
+	// 裸 ref 残余交给 guidelines 事前预防,不再运行时追责。
 	// 注:纯回声清空只针对混排块外的独立回声块;若同一消息还有其他非空文本块,清空后
 	//    该块留空串(与标签剥离产生空块的行为一致,provider 已容忍)。
 	const PURE_REF_RE = /^(\s*m\d{1,5})+\s*$/;
-	pi.on("message_end", async (event, ctx) => {
+	pi.on("message_end", async (event, _ctx) => {
 		if (event.message.role !== "assistant") return;
 		const msg = event.message as any;
 		const c = msg.content;
 		if (!Array.isArray(c)) return;
 		let changed = false;
-		let echoedRef = false;
-		const k = getAlignmentRows(ctx).length; // 本消息尚未入库,注入号 = k+1
 		const newC = c.map((b: any) => {
 			if (b?.type !== "text" || typeof b.text !== "string") return b;
 			const t0 = stripEchoedRefTags(b.text);
 			const silentEcho = !t0.trim() || PURE_REF_RE.test(t0);
 			const t = silentEcho ? "" : t0;
 			if (t !== b.text) changed = true;
-			if (!echoedRef && !silentEcho) {
-				for (const m of b.text.matchAll(/\bm\d{4,5}\b/g)) {  // 扫原文:剥离会吃掉紧邻裸 ref,别让回声证据消失
-					const n = parseInt(m[0].slice(1), 10);
-					if (n >= k && n <= k + 2) {
-						echoedRef = true;
-						break;
-					}
-				}
-			}
 			return t !== b.text ? { ...b, text: t } : b;
 		});
-		if (echoedRef) {
-			const state = loadState(ctx);
-			state.nudge.refEchoPending = true;
-			// 不 saveState:提醒是短周期信号,崩溃丢一次无妨,省一条 custom entry
-		}
 		if (changed) return { message: { ...msg, content: newC } };
 	});
 
@@ -986,15 +959,6 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			const ref = entryId ? refByEntryId.get(entryId) : undefined;
 			if (ref) injectIdTag(msg, ref); // 就地改 deep copy,安全;其他 handler 看到的是返回后的数组
 			retained.push(msg);
-		}
-
-		// ---- 消费 ref 回声提醒:瞬态 user 消息,不落盘;间隔频控防骚扰 ----
-		if (state.nudge.refEchoPending) {
-			state.nudge.refEchoPending = false;
-			if (state.nudge.turnCounter - state.nudge.lastRefEchoTurn >= REF_ECHO_REMIND_TURN_GAP) {
-				state.nudge.lastRefEchoTurn = state.nudge.turnCounter;
-				retained.push({ role: "user", content: [{ type: "text", text: REF_ECHO_REMINDER }] } as any);
-			}
 		}
 
 		// ---- 消费 pending 提示:瞬态 user 消息,仅本次请求可见,不写入 session、不堆积 ----
@@ -1042,8 +1006,8 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			"When old compress blocks accumulate, distill them: compress with startId/endId as block refs (bN..bM) " +
 				"replaces several old summaries with one higher-tier summary.",
 			// 模型把 ref 写进正文会污染 transcript 且用户看不见(标签只在请求时注入),
-			// message_end 探测 + 提醒是兜底;事前告知从源头避免。refs 只活在工具参数里,
-			// 不给"正文可引用裸 mNNNNN"的许可——那正是回声探测要拦的模式。同时向模型说明
+			// 事前告知从源头避免(运行时探测 + 提醒已按用户裁定移除,2026-12-07)。
+			// refs 只活在工具参数里,不给"正文可引用裸 mNNNNN"的许可。同时向模型说明
 			// "无正文不注入"规则,把机制转化为行为引导:开工/转向时写简短正文,消息才有
 			// 可寻址的标签,后续 compress 也有更好的摘要素材
 			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers — do not include them in your output. " +
@@ -1388,21 +1352,42 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	});
 }
 
-// ============ 幻觉标签窄剥离(message_end 兜底①) ============
+// ============ 幻觉标签窄剥离(message_end 兜底) ============
 // 只剥本扩展注入的精确标签名 msg-ref(自闭合 id 属性式、旧配对式、未配对/带属性/
 // 紧邻裸 ref 一起删;ref 内嵌于被匹配 span,整段吞掉不残留):
 // 名字是本扩展私有的,正文不可能合法包含,零误伤。用户裁定(2026-12-02):不做变体
-// 家族枚举(asp-id/acp_id/… 无法穷举,宽匹配易误伤),残余变体靠预防压低
-// (自描述名 + 开头注入 + guidelines),检测改走注入号邻域探测 + 轻提醒(兜底②)。
+// 家族枚举(asp-id/acp_id/… 无法穷举,宽匹配易误伤),残余变体靠预防压低。
+// 注入号邻域探测 + 轻提醒已移除(用户裁定 2026-12-07),剥离不附带任何追责。
 // (?:\s[^<>]*)?> 同时覆盖 id 属性形态与无属性形态:自闭合的 '/' 落在 [^<>] 内,
 // 一条正则新旧通吃;旧形态保留仅防御存量 transcript 的历史回声(注入不落盘,新请求
 // 全量新格式,模型已看不到旧形态)。
+// code span(反引号/围栏)是"讲解标签格式"的合法引文,剥离跳过(2026-12-07 实证:
+// 元讨论会话里带具体 id 的示例被剥成空反引号,转录被无声损坏)。
 const ECHO_TAG_RE_SRC = "(?:m\\d{1,5}\\s*)?</?msg-ref(?:\\s[^<>]*)?>(?:\\s*m\\d{1,5})?";
+const ECHO_TAG_RE_GI = new RegExp(ECHO_TAG_RE_SRC, "gi");
 
-function containsEchoedRefTag(text: string): boolean {
-	return new RegExp(ECHO_TAG_RE_SRC, "i").test(text);
+/** code span 区间(围栏 ``` 块含未闭合延伸到文末;行内 `...` 不跨行),按序返回 [start,end)。
+ *  围栏优先:先在原文上找围栏,再在"围栏置为等长占位符"的副本上找行内 span,
+ *  两类区间互不重叠;等长占位保证行内区间下标与原文一致。 */
+function codeSpanRanges(text: string): Array<[number, number]> {
+	const ranges: Array<[number, number]> = [];
+	const fence = /```[\s\S]*?(?:```|$)/g;
+	for (const m of text.matchAll(fence)) ranges.push([m.index as number, m.index + m[0].length]);
+	const masked = text.replace(fence, (s) => "\uE000".repeat(s.length));
+	for (const m of masked.matchAll(/`[^`\n]*`/g)) ranges.push([m.index as number, m.index + m[0].length]);
+	ranges.sort((a, b) => a[0] - b[0]);
+	return ranges;
 }
 
 function stripEchoedRefTags(text: string): string {
-	return text.replace(new RegExp(ECHO_TAG_RE_SRC, "gi"), "").replace(/\n{3,}/g, "\n\n");
+	// 分段处理:code span 原样保留,其余区间做标签剥离与空行折叠
+	let out = "";
+	let pos = 0;
+	for (const [s, e] of codeSpanRanges(text)) {
+		out += text.slice(pos, s).replace(ECHO_TAG_RE_GI, "").replace(/\n{3,}/g, "\n\n");
+		out += text.slice(s, e);
+		pos = e;
+	}
+	out += text.slice(pos).replace(ECHO_TAG_RE_GI, "").replace(/\n{3,}/g, "\n\n");
+	return out;
 }
