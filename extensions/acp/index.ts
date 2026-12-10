@@ -49,6 +49,14 @@
  * 机制时举的带数字示例被判为回声),且剥离使"违规证据"不可见,提醒从转录看无中生有。
  * 变体家族(asq-id/acp_id/…)按用户裁定不枚举不剥离(无法穷举且宽匹配易误伤)。
  *
+ * 拥抱+暗中修正(2026-12-08,用户裁定,方针反转):"要求模型不输出系统生成的模式"
+ * 是在跟模式对抗,echo 履禁不绝的根因在此。改为正面接纳:guidelines 要求回复开头
+ * 带一枚自标签(无正文可省略),message_end 把开头标签的号码暗中对齐到本消息真实
+ * ref(message_end 先于持久化,rows 不含本消息 → ref=m{rows.length+1}),修正后的
+ * 标签随消息落盘;注入端对落盘标签就地改写为当前 ref(原生 compaction/branch 行
+ * 插入会使落盘号码过期)。窄剥离/纯回声清空/code span 豁免全部退役:开头之外的
+ * 标签、裸 ref、变体形态一律不管。
+ *
  * 标签格式演进(2026-12-03,用户指定):配对式改为自闭合属性式(单标签内嵌 id 属性)——
  * 彻底消除闭合标签的输出端补全诱因。注入是每请求对 deep copy 就地做的,旧格式不落盘、
  * 换版即全量切换;窄剥离正则同时覆盖新旧两种形态(旧形态仅防御存量 transcript 的历史回声)。
@@ -73,6 +81,12 @@ const ID_TAG_PREFIX = `<msg-ref id=`;
 const ID_TAG_SUFFIX = `/>`;
 const REF_RE = /^m(\d{1,5})$/;
 const BLOCK_REF_RE = /^b(\d+)$/;
+
+// 2026-12-08:开头自标签识别(宽松:大小写/引号/自闭合斜杠/旧配对式/无属性形态都认,
+// 含紧邻裸 ref 与闭合标签)。仅锚定“文本开头的自标签”——围栏/行内引文天然匹配不到
+// (标签不在开头);正文其余位置的标签一律不管(拥抱+暗中修正,用户裁定)。
+const LEADING_TAG_RE =
+	/^\s*<msg-ref(?:\s+id\s*=\s*["']?m\d{1,5}["']?\s*\/?\s*|[^<>]*?)>(?:\s*m\d{1,5})?(?:\s*<\/msg-ref>)?/i; // 闭合标签可选,仅在真有闭合标签时才连带前导空白(不吞标签与正文间空格)
 
 // ---- 用量提示(自然边界触发,用户偏好:控制带 180K~250K,不要频繁 nudge)----
 // 软限:超过后在自然边界(agent 一轮结束/todo 完成)提示;目标:提示里让模型压到这儿
@@ -344,26 +358,29 @@ function entryMessage(entry: any): any {
 	return entry?.message ?? entry?.data ?? undefined;
 }
 
-/** 给一条消息的开头插入 msg-ref 标签(自闭合属性式 <msg-ref id=mNNNNN/>,就地修改 deep copy)。
- *  位置在开头而非结尾:结尾注入让"每条消息都以 </tag> 收尾"成为强模式,模型输出端
- *  会模式补全出结尾标签流(2026-11 实证的主要幻觉形态);开头注入没有结尾补全诱因,
- *  没有 text block(纯 toolCall 消息,agentic 会话里占多数)就不注入、也不新建块
- *  (用户裁定:无中生有的文本块本身是异常模式):这些消息的 ref 由相邻标签隐含覆盖
- *  (ref 按对齐行序号分配,compress 范围照常可达),search_context 仍能给它们的 ref;
- *  guidelines 会向模型说明该规则,鼓励在开工/转向时写简短正文。 */
+/** 给一条消息的开头写入 msg-ref 标签(自闭合属性式 <msg-ref id=mNNNNN/>,就地修改 deep copy)。
+ *  开头已有标签(模型自标签,经 message_end 修正后落盘)→ 就地改写为当前 ref:原生
+ *  compaction/branch 行插入会使行号漂移,落盘标签的号码可能过期,替换保证模型永远
+ *  看到与本次请求一致的有效号码;否则前置注入。位置在开头而非结尾:结尾注入让"每条
+ *  消息都以 </tag> 收尾"成为强模式,模型输出端会模式补全出结尾标签流(2026-11 实证的
+ *  主要幻觉形态);没有 text block(纯 toolCall 消息,agentic 会话里占多数)就不动、
+ *  也不新建块(用户裁定:无中生有的文本块本身是异常模式):这些消息的 ref 由相邻
+ *  标签隐含覆盖(ref 按对齐行序号分配,compress 范围照常可达),search_context 仍能
+ *  给它们的 ref;guidelines 会向模型说明该规则,鼓励在开工/转向时写简短正文。 */
 function injectIdTag(msg: any, ref: string): void {
 	if (!msg || typeof msg !== "object") return;
 	const c = msg.content;
+	const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
 	if (typeof c === "string") {
 		if (!c.trim()) return;
-		const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
-		msg.content = tag + (c.startsWith("\n") ? c : "\n" + c);
+		const m = LEADING_TAG_RE.exec(c);
+		msg.content = m ? tag + c.slice(m[0].length) : tag + (c.startsWith("\n") ? c : "\n" + c);
 	} else if (Array.isArray(c)) {
-		// 插进第一个非空 text block(跳过 thinking 等非文本块);没有就不注入
+		// 第一个非空 text block(跳过 thinking 等非文本块);没有就不动
 		for (const b of c) {
 			if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
-				const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
-				b.text = tag + (b.text.startsWith("\n") ? b.text : "\n" + b.text);
+				const m = LEADING_TAG_RE.exec(b.text);
+				b.text = m ? tag + b.text.slice(m[0].length) : tag + (b.text.startsWith("\n") ? b.text : "\n" + b.text);
 				return;
 			}
 		}
@@ -467,7 +484,7 @@ function nudgeText(tokens: number, limits: AcpLimits, hint = ""): string {
 		`use \`compress\` (mNNNNN ids from <msg-ref id=mNNNNN/> tags as startId/endId) to summarize completed ranges ` +
 		`and free ~${need.toLocaleString()} tokens, bringing usage toward ~${limits.target.toLocaleString()}. ` +
 		`If everything is genuinely still in active use, continue and compress later. ` +
-		`Do not echo <msg-ref id=.../> tags in your output — they are system-injected markers, not content.` +
+		`Open your reply with the usual <msg-ref id=mNNNNN/> tag; an off number is silently corrected.` +
 		hint
 	);
 }
@@ -893,33 +910,31 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		}
 	});
 
-	// ---- message_end: 幻觉标签窄剥离(用户裁定 2026-12-02:变体家族不枚举、不宽剥离,易误伤)----
-	// ① 窄剥离:只剥本扩展注入的精确 msg-ref 标签(含紧邻裸 ref)——名字私有,零误伤;
-	//   反引号/围栏内的引用除外(code span 是"讲解标签格式"的合法引文,2026-12-07 实证:
-	//   元讨论会话里带具体 id 的示例被剥成空反引号,转录被无声损坏)。
-	// ② 纯回声静默替换(用户裁定 2026-12-03):剥离后整块只剩裸 ref 或为空——零内容价值,
-	//    直接清空。
-	// 注入号邻域探测 + 轻提醒已按用户裁定移除(2026-12-07):合法引用与真幻觉在文本形态上
-	// 不可区分(实证:讲解本扩展的回复被判回声),且剥离后证据不可见,提醒看似无中生有;
-	// 裸 ref 残余交给 guidelines 事前预防,不再运行时追责。
-	// 注:纯回声清空只针对混排块外的独立回声块;若同一消息还有其他非空文本块,清空后
-	//    该块留空串(与标签剥离产生空块的行为一致,provider 已容忍)。
-	const PURE_REF_RE = /^(\s*m\d{1,5})+\s*$/;
-	pi.on("message_end", async (event, _ctx) => {
+	// ---- message_end: 开头自标签暗中修正(2026-12-08 用户裁定:拥抱+修正,方针反转)----
+	// 模型按注入模式给自己贴的开头标签予以接纳:号码错也对齐到本消息的真实 ref。
+	// message_end 先于持久化(agent-session _replaceMessageInPlace 注释实证),rows
+	// 不含本消息,故本消息 ref = m{rows.length+1};修正后的标签随消息落盘、UI 可见。
+	// 正文其余位置的标签、裸 ref、变体形态一律不管(旧窄剥离/纯回声清空/code span
+	// 豁免随之退役)。围栏无需显式豁免:正则锚定文本开头,标签不在开头就匹配不到。
+	pi.on("message_end", async (event, ctx) => {
 		if (event.message.role !== "assistant") return;
 		const msg = event.message as any;
 		const c = msg.content;
 		if (!Array.isArray(c)) return;
-		let changed = false;
-		const newC = c.map((b: any) => {
-			if (b?.type !== "text" || typeof b.text !== "string") return b;
-			const t0 = stripEchoedRefTags(b.text);
-			const silentEcho = !t0.trim() || PURE_REF_RE.test(t0);
-			const t = silentEcho ? "" : t0;
-			if (t !== b.text) changed = true;
-			return t !== b.text ? { ...b, text: t } : b;
-		});
-		if (changed) return { message: { ...msg, content: newC } };
+		// 只看第一个非空 text block(与注入位置一致);开头无自标签则整条不管
+		for (let i = 0; i < c.length; i++) {
+			const b = c[i];
+			if (b?.type !== "text" || typeof b.text !== "string" || !b.text.trim()) continue;
+			const m = LEADING_TAG_RE.exec(b.text);
+			if (!m) return;
+			const rows = getAlignmentRows(ctx);
+			const ref = REF_PREFIX + String(rows.length + 1).padStart(REF_WIDTH, "0");
+			const fixed = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}` + b.text.slice(m[0].length);
+			if (fixed === b.text) return; // 号码已对且形态规范:零改动
+			const newC = c.slice();
+			newC[i] = { ...b, text: fixed };
+			return { message: { ...msg, content: newC } };
+		}
 	});
 
 	// ---- context: 核心流水线(sync → prune → 注入 id 标签)----
@@ -1005,14 +1020,15 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				"ids from <msg-ref id=mNNNNN/> tags and write a complete technical summary.",
 			"When old compress blocks accumulate, distill them: compress with startId/endId as block refs (bN..bM) " +
 				"replaces several old summaries with one higher-tier summary.",
-			// 模型把 ref 写进正文会污染 transcript 且用户看不见(标签只在请求时注入),
-			// 事前告知从源头避免(运行时探测 + 提醒已按用户裁定移除,2026-12-07)。
-			// refs 只活在工具参数里,不给"正文可引用裸 mNNNNN"的许可。同时向模型说明
-			// "无正文不注入"规则,把机制转化为行为引导:开工/转向时写简短正文,消息才有
-			// 可寻址的标签,后续 compress 也有更好的摘要素材
-			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers — do not include them in your output. " +
-				"Refs exist only as compress/decompress parameters: never put mNNNNN ids, tag-like markers, or invented ids in your reply text. " +
-				"Messages with no text of your own carry no ref tag — so briefly state your intent before starting a piece of " +
+			// 2026-12-08 用户裁定:拥抱自标签(方针反转)。模型浸泡在"每条消息开头都有
+			// 标签"的模式里,禁止输出是对抗模式,echo 屡禁不绝;改为正面接纳——开头一枚
+			// 自标签成为规范行为,号码错由 message_end 暗中对齐,其余位置不管。同时保留
+			// "无正文不注入"说明,鼓励开工/转向时写简短正文,消息才有可寻址的标签
+			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers. " +
+				"Embrace the pattern: open each reply with exactly one <msg-ref id=.../> tag (use the next id in sequence; " +
+				"the system silently corrects an off number), and omit it only when the reply has no body text. " +
+				"Tags belong at the start only — refer to earlier messages in prose (bare mNNNNN or plain description). " +
+				"Messages with no text of your own carry no tag — so briefly state your intent before starting a piece of " +
 				"work or exploration, and state findings, results, or decisions when completing or pivoting; " +
 				"these short statements keep each step addressable and summarizable.",
 		],
@@ -1352,42 +1368,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	});
 }
 
-// ============ 幻觉标签窄剥离(message_end 兜底) ============
-// 只剥本扩展注入的精确标签名 msg-ref(自闭合 id 属性式、旧配对式、未配对/带属性/
-// 紧邻裸 ref 一起删;ref 内嵌于被匹配 span,整段吞掉不残留):
-// 名字是本扩展私有的,正文不可能合法包含,零误伤。用户裁定(2026-12-02):不做变体
-// 家族枚举(asp-id/acp_id/… 无法穷举,宽匹配易误伤),残余变体靠预防压低。
-// 注入号邻域探测 + 轻提醒已移除(用户裁定 2026-12-07),剥离不附带任何追责。
-// (?:\s[^<>]*)?> 同时覆盖 id 属性形态与无属性形态:自闭合的 '/' 落在 [^<>] 内,
-// 一条正则新旧通吃;旧形态保留仅防御存量 transcript 的历史回声(注入不落盘,新请求
-// 全量新格式,模型已看不到旧形态)。
-// code span(反引号/围栏)是"讲解标签格式"的合法引文,剥离跳过(2026-12-07 实证:
-// 元讨论会话里带具体 id 的示例被剥成空反引号,转录被无声损坏)。
-const ECHO_TAG_RE_SRC = "(?:m\\d{1,5}\\s*)?</?msg-ref(?:\\s[^<>]*)?>(?:\\s*m\\d{1,5})?";
-const ECHO_TAG_RE_GI = new RegExp(ECHO_TAG_RE_SRC, "gi");
-
-/** code span 区间(围栏 ``` 块含未闭合延伸到文末;行内 `...` 不跨行),按序返回 [start,end)。
- *  围栏优先:先在原文上找围栏,再在"围栏置为等长占位符"的副本上找行内 span,
- *  两类区间互不重叠;等长占位保证行内区间下标与原文一致。 */
-function codeSpanRanges(text: string): Array<[number, number]> {
-	const ranges: Array<[number, number]> = [];
-	const fence = /```[\s\S]*?(?:```|$)/g;
-	for (const m of text.matchAll(fence)) ranges.push([m.index as number, m.index + m[0].length]);
-	const masked = text.replace(fence, (s) => "\uE000".repeat(s.length));
-	for (const m of masked.matchAll(/`[^`\n]*`/g)) ranges.push([m.index as number, m.index + m[0].length]);
-	ranges.sort((a, b) => a[0] - b[0]);
-	return ranges;
-}
-
-function stripEchoedRefTags(text: string): string {
-	// 分段处理:code span 原样保留,其余区间做标签剥离与空行折叠
-	let out = "";
-	let pos = 0;
-	for (const [s, e] of codeSpanRanges(text)) {
-		out += text.slice(pos, s).replace(ECHO_TAG_RE_GI, "").replace(/\n{3,}/g, "\n\n");
-		out += text.slice(s, e);
-		pos = e;
-	}
-	out += text.slice(pos).replace(ECHO_TAG_RE_GI, "").replace(/\n{3,}/g, "\n\n");
-	return out;
-}
+// ============ 幻觉标签窄剥离 —— 已退役(2026-12-08) ============
+// 拥抱+暗中修正方针下不再剥离:开头自标签由 message_end 暗中对齐号码(见上方
+// message_end 处理器),开头之外的标签/裸 ref/变体一律不管。本节原窄剥离
+// (ECHO_TAG_RE/codeSpanRanges/stripEchoedRefTags)与纯回声清空(PURE_REF_RE)随之删除。
