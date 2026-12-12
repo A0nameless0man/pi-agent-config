@@ -72,6 +72,7 @@ pi 核心工具仅包含 read / write / edit / bash,**没有 `task` 工具**。�
 -   **角色定义**:`~/.pi/agent/agents/*.md`(全局)/ `.pi/agents/*.md`(项目)/ `.agents/agents/*.md`,预置角色包括 `planner`(计划)、`reviewer`(审查)与四档 `worker`(执行,见下方角色模型分工),另内置 `general-purpose` / `Explore` / `Plan`;`Designer` 由 glla 按需生成,不在本仓库模板体系内
 -   **并发**:后台子Agent默认 10 并发,现配 6,超出自动排队;`/agents` → Settings 可调整
 -   **超长无进展 tool call 自动终止（重要陷阱，机制已实证 2026-09-30）**:终止者不是 pi-subagents/pi core（两者均无工具调用时长超时，已全量枚举源码确证），而是**本机 GLA heartbeat 的 subagent hang 升级**：子代理无进展（判据仅 toolUses 与输出 token，工具结束才计数）达 30min（默认；GLA settings 键 `subagentHangEscalationMinutes`，0=禁用，1-4 回落 30）时经 `subagents:rpc:stop` abort，报错 "This operation was aborted"，状态误标 "STOPPED BY THE USER"（与用户无关、与 OOM 无关；实测四要素全中，详见 extensions/bg-task/DESIGN.md §9）。长时监视**已改用 bg-task 扩展**（watchdog skill 的 bg_task_start + bg_task_join 事件驱动阻塞,2026-09-30 落地）,不再需要短轮询规避;escalation 已全局设 0（`subagentHangEscalationMinutes`）。历史短轮询模式（watchdog.sh,已退役）仅存于 git 历史
+-   **`resume` 被拒 "Agent is already processing" 而代理并无活动(2026-12-10 实证)**:子代理写完最终报告(或回合末尾调用了记忆类工具)后,其 pi 会话可能停在"处理中"而不收尾——转录文件在最终消息后零增长,`get_subagent_result` 能取到报告,但 `resume` 每次先回"已恢复"再立刻报 already processing,`steer_subagent` 报 not running。不要重起一个新代理丢掉它的上下文:`session_list` 找到标题形如 `worker#<代理 id 前 8 位>` 的会话,`session_cancel_turn` 取消挂住的回合,再 `resume` 即生效(保留原上下文)。预防:任务书里写明 worker 结束时不要调用记忆工具
 -   **上下文传递**:`Agent` 的 prompt 即任务交接文档,必须包含下方 目标 / 工作环境 / 约束条件 / 参考信息 四要素
 -   **管理命令**:`/agents` 交互菜单(查看运行中 agent、创建/编辑自定义 agent、调整并发/嵌套深度等)
 
@@ -188,6 +189,8 @@ graph TD
 #### 跨会话资源协调（内存脆弱作业）
 
 同一台机器上常有多个 pi 会话并行（`session_list` 可见）。**默认**各会话互不知情；若本会话要跑内存脆弱的长作业——典型是经 9p/drvfs 读大文件且不能断点续跑的进程（WSL 16 GB 机器上的 lio_offline 回放：9p 读要 order-4 连续页，内存一紧就 ENOMEM 丢分片，OOM killer 又专挑最大的进程杀）——**必须**在起跑前 `session_list` 找出同机其他用户会话并 `session_send_message` 告知：作业性质、预计时长、对其他会话的要求（不起编译/不起 >N GB 作业的窗口）。收到方的承诺不能替代自己的门控：起跑门控仍要同时看 cc1plus 数与 MemAvailable，运行期间用 bg-task 看护可用内存并在低水位告警；给子代理的 brief 同样写明内存上限与"禁止并行起多条全量运行"。2026-12-04 实证：建图会话凭估算在 22:00 放行另一会话编译（-j3），22:46 OOM 杀掉了已跑 4 小时、91% 的回放，重试脚本清空 run 目录后 4 次重试耗尽，整包从头再来。
+
+**colcon 的包内并行度只认 `MAKEFLAGS`（2026-12-12 实证，同晚两个会话各踩一次）**：`colcon_cmake/task/cmake/build.py` 仅在 `MAKEFLAGS` 里没有 `-j/-l/--jobs/--load-average` 时才给 `cmake --build` 追加 `-j<cpu_count> -l<cpu_count>`，所以 `CMAKE_BUILD_PARALLEL_LEVEL`、脚本自定义的 `BUILD_JOBS` 之类都会被这个追加覆盖。`fast_lio_multi_ros2` 的重型模板编译单元单个 cc1plus 峰值 3–4 GB，24 GB 内存的机器上两个会话各自默认 `-j16` 叠加会把 MemAvailable 压到 2 GiB 以内（本次即如此，靠按 build 目录 cwd 精确定位进程后杀掉自己的构建才没出事，另一会话的经验是 `-j4` 下包内峰值 8–10 GiB）。默认：起全量构建前 `session_list`，用 `MAKEFLAGS=-j4` 这类显式上限；`-l<load>` 只限负载不限内存，对内存没有保护作用。例外：小包（纯 msgs/type_support）并发影响可忽略。
 
 ---
 
@@ -450,6 +453,18 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **必须**:判断行尾/CR 一律用不经 argv 传控制字符的方法:`git ls-files --eol <path>`(看 `i/lf w/crlf` 列,索引与工作区各自的真实行尾)、`grep -c -P '\x0d'`、`tr -cd '\r' < file | wc -c`、`od -c file | head`、`file file`;`$'\r'` 写法只在 Linux 机器的 bash 工具里可信。数出来的值恰好等于总行数,就是空模式在骗人:先怀疑探针,再怀疑文件。
 
 ---
+
+#### 陷阱 13:用 `git archive | tar -x` 解包做逐提交增量验证时,文件 mtime 是提交时间,验证又总在提交之后才跑,后续步骤改动过的源文件比上一步的构建产物旧,make 直接跳过不重编(2026-12-09 实证)
+
+**根因**:`git archive` 产出的 tar 不带工作区 mtime,解出的文件 mtime 取归档内的提交时间戳。一条复用同一构建目录做增量构建的“逐提交隔离验证”链,从第二步起凡是提交时间早于上一步构建时间的改动文件都不会触发重编,跑的是上一步留下的旧二进制。实测:某条链的中间步报 `test_ft_executor` “通过”,实际执行的是第一步留下的空壳二进制(46 条按设计应红的用例根本不存在);下一步因提交时间更晚才真重编,红得莫名其妙。此前各条链里第一步之后的“通过”全部作废,需重验。
+
+**必须**:(1) 增量验证的每一步先按内容差异 touch——对本次解包与上一步快照各做一份 `md5sum` 清单,`comm -13` 求出新增与变化的文件后只 `touch` 这些文件再构建,输出行带 `changed=N` 便于审计“这一步到底重编了什么”;(2) 更保守的做法是每步全新构建目录(慢但无歧义);(3) 提供 `VERIFY_DRY=1` 干跑,确认第一步全刷、后续步只刷差异;(4) 任何“隔离验证通过”的结论,先确认被测二进制的 mtime 晚于它所用源文件的提交时间。
+
+#### 陷阱 14:易失目录里的工具脚本被清后凭记忆重写，丢了关键步骤，静默验证错对象（2026-12-11 实证）
+
+**根因**:`/tmp` 下的验证/构建辅助脚本在 WSL 重启后被清空，凭记忆重写后与原件不等价——逐提交隔离验证脚本连丢三个关键点：① 必须经 `pixi run` 启动（依赖包配置需要环境激活，脚本自己只设 PATH）；② 被跳过的 SLAM 栈包要在隔离 install 里放 `share/<pkg>/package.sh` 空桩，否则 colcon 拒绝构建本包；③ 本包构建必须带 `--base-paths <快照目录>`，而脚本先 `cd` 到了主工作区——于是编译的是主工作区**当下的文件**（含其他 worker 未提交的改动）而不是提交快照。前两点表现为立即失败（好排查），第三点只有在工作区恰好有并发改动时才暴露为链接错误；若没有并发改动，它会对着错误的源码树报“通过”。
+
+**必须**:(1) 易失脚本重写后，先用一个**已知通过的提交**冒烟一次，并核对脚本产出的守卫信息（路径、源目录）而不是只看退出码;(2) 隔离验证脚本里加**“我在验证什么”的断言**——如 `CMakeCache.txt` 的 `CMAKE_HOME_DIRECTORY` 必须等于快照目录、被测二进制的 mtime 必须晚于快照解包时间——不满足就直接失败;(3) 重要脚本不要只放 `/tmp`：随仓库文档或工作树的 `tools/` 目录入库，重写时以入库版为准;(4) 失败后先分清“环境/脚本失败”与“被测代码失败”（看报错落点是 colcon 选包/配置阶段还是编译链接阶段），不要把前者当成提交有缺陷去改代码。
 
 ## 文件编辑
 
