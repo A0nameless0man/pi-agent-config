@@ -35,6 +35,12 @@ install/
 
 # ---- 运行时状态文件 ----
 .glla-subagent-sync.json
+# pi 崩溃日志(crash-log 功能产物,两台以上机器根目录都出现过)
+crashes.json
+# 项目信任存储与 node 编译缓存、临时目录:机器本地运行时状态
+trust.json
+node-compile-cache/
+tmp/
 
 # ---- 编译产物 --
 __pycache__/
