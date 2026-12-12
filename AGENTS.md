@@ -466,6 +466,12 @@ cargo build --release 2>&1 | tee /tmp/build.log
 
 **必须**:(1) 易失脚本重写后，先用一个**已知通过的提交**冒烟一次，并核对脚本产出的守卫信息（路径、源目录）而不是只看退出码;(2) 隔离验证脚本里加**“我在验证什么”的断言**——如 `CMakeCache.txt` 的 `CMAKE_HOME_DIRECTORY` 必须等于快照目录、被测二进制的 mtime 必须晚于快照解包时间——不满足就直接失败;(3) 重要脚本不要只放 `/tmp`：随仓库文档或工作树的 `tools/` 目录入库，重写时以入库版为准;(4) 失败后先分清“环境/脚本失败”与“被测代码失败”（看报错落点是 colcon 选包/配置阶段还是编译链接阶段），不要把前者当成提交有缺陷去改代码。
 
+#### 陷阱 15:多个 agent 共用一棵增量构建树,不同代的目标文件混进同一个二进制,在成员访问处 SIGSEGV(2026-12-12 实证)
+
+**根因**:同一工作树里多个 agent 的构建经 `flock` 串行化,但每次只重编“相对当时源码已过期”的目标文件。合并 main 改了头文件里的类布局(`bool prev_l6_`/`int light_state_` 换成 `RemoteLights remote_lights_`),随后构建分两批完成(先本包;依赖包重装头文件后又编了一批 includer),结果 `can_runtime_node_core` 里一半 .o 是 19:04 编的、一半是 19:31 编的,时间戳都晚于头文件,却不是同一份布局。链接出的 `test_can_runtime_node` 在第一条用例给 `drive_limit_file_` 赋值时段错误(gdb 栈:`CanRuntimeNode::setup_drive_limits` → `std::string::operator=(&&)`),`test_function_test_chain` 与拉起同一节点二进制的 launch 类 pytest 同批倒下。按 mtime 找“过期 .o”找不到(`find ! -newer <头文件>` 为空)。清空 `build/<pkg>` 与 `install/<pkg>` 整包重建(22 分钟)后 106/106、9/9 全过,两种 RMW 都过。
+
+**必须**:(1) 合并或切换让头文件里的**类布局**变化(成员增删、类型替换)之后,不要直接信任增量构建出的二进制;若出现“第一条用例就 SIGSEGV,栈落在成员赋值或构造上”,先清空该包的 `build/<pkg>` 与 `install/<pkg>` 整包重建,再怀疑代码;(2) 依赖包的头文件被重新安装会让 includer 分批重编——合并 main 后的第一次构建应**先**重编被改动的依赖(`colcon build --packages-up-to <pkg> --packages-skip <pkg>`),再构建本包,中间不要穿插别的构建;(3) 手工删过 `CMakeFiles/<target>.dir` 之后 `cmake --build` 会报 `build.make: No such file or directory`,必须走 colcon 让它重新配置;(4) 系统 gdb 在 pixi 环境里起不来(`libpython3.10` 与 conda `libexpat` 符号冲突):`env -i` 在环境外起 gdb,再把环境逐条 `set environment K=V` 交给被调试进程(`LD_LIBRARY_PATH` 最后设);(5) WSL 的 `core_pattern` 是管道(`|/wsl-capture-crash`),拿不到 core 文件,别走 core 路线。例外:只改函数体、不改类布局的头文件变化不触发,增量构建可信。
+
 ## 文件编辑
 
 ### 批量编辑策略
