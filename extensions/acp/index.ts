@@ -1024,8 +1024,11 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			// 标签"的模式里,禁止输出是对抗模式,echo 屡禁不绝;改为正面接纳——开头一枚
 			// 自标签成为规范行为,号码错由 message_end 暗中对齐,其余位置不管。同时保留
 			// "无正文不注入"说明,鼓励开工/转向时写简短正文,消息才有可寻址的标签
+			// 2026-12-13 用户指定:guidelines 写明编号推算式——下一 id = 上一消息 id + 1 +
+			// 其间 toolCall 数(每条 toolResult 各占一号,纯 toolCall 消息占号但不带标签)
 			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers. " +
-				"Embrace the pattern: open each reply with exactly one <msg-ref id=.../> tag (use the next id in sequence; " +
+				"Embrace the pattern: open each reply with exactly one <msg-ref id=.../> tag (next id = previous message's id + 1 + " +
+				"the number of tool calls issued since then, because each tool call's result occupies its own id; " +
 				"the system silently corrects an off number), and omit it only when the reply has no body text. " +
 				"Tags belong at the start only — refer to earlier messages in prose (bare mNNNNN or plain description). " +
 				"Messages with no text of your own carry no tag — so briefly state your intent before starting a piece of " +
