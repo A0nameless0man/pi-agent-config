@@ -51,3 +51,4 @@ __pycache__/
 Thumbs.db
 *.swp
 .bg-task/
+/llm-dump/
