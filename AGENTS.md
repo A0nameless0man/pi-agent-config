@@ -472,6 +472,12 @@ cargo build --release 2>&1 | tee /tmp/build.log
 
 **必须**:(1) 合并或切换让头文件里的**类布局**变化(成员增删、类型替换)之后,不要直接信任增量构建出的二进制;若出现“第一条用例就 SIGSEGV,栈落在成员赋值或构造上”,先清空该包的 `build/<pkg>` 与 `install/<pkg>` 整包重建,再怀疑代码;(2) 依赖包的头文件被重新安装会让 includer 分批重编——合并 main 后的第一次构建应**先**重编被改动的依赖(`colcon build --packages-up-to <pkg> --packages-skip <pkg>`),再构建本包,中间不要穿插别的构建;(3) 手工删过 `CMakeFiles/<target>.dir` 之后 `cmake --build` 会报 `build.make: No such file or directory`,必须走 colcon 让它重新配置;(4) 系统 gdb 在 pixi 环境里起不来(`libpython3.10` 与 conda `libexpat` 符号冲突):`env -i` 在环境外起 gdb,再把环境逐条 `set environment K=V` 交给被调试进程(`LD_LIBRARY_PATH` 最后设);(5) WSL 的 `core_pattern` 是管道(`|/wsl-capture-crash`),拿不到 core 文件,别走 core 路线。例外:只改函数体、不改类布局的头文件变化不触发,增量构建可信。
 
+#### 陷阱 16:ssh 单引号远程命令里内联 Python,`\"` 原样进 Python(2026-12-14 实证)
+
+**根因**:`ssh host 'python - << "PY" … PY'` 这类写法外层是单引号,内部既不能用单引号、也不能靠 `\"` 转义——bash 单引号内的反斜杠不做处理,`\"` 原样传给 Python,f-string 里直接报 `SyntaxError: unexpected character after line continuation character`(同一会话里探针连错两次)。更糟的一次在 server 上的边界切换脚本里:`systemctl stop` 之后才执行的内联 Python 带这个错,脚本以 status=1 退出,训练停了 14 分钟才被看护的 `unit_down` 发现;而上线前的“干跑”跑的是等价的独立命令,不是脚本原文。
+
+**必须**:(1) 超过一两行的 Python 不内联进远程命令——本地 `write` 成 `.py`,`scp` 到远端再执行(常用的探针脚本可常驻远端复用);(2) 确需内联时只用双引号字符串,Python 源码里不出现任何反斜杠转义;(3) 只在停机窗口内才执行的步骤,上线前用**脚本本体**干跑一遍(输入可用旧 ckpt 的副本),等价命令通过不算验证;(4) 这类脚本在停机后失败的分支要显式告警或自动回到可运行状态,不要只靠看护兜底。
+
 ## 文件编辑
 
 ### 批量编辑策略
