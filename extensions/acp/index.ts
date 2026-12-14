@@ -61,6 +61,13 @@
  * 彻底消除闭合标签的输出端补全诱因。注入是每请求对 deep copy 就地做的,旧格式不落盘、
  * 换版即全量切换;窄剥离正则同时覆盖新旧两种形态(旧形态仅防御存量 transcript 的历史回声)。
  *
+ * 标签格式演进(2026-12-14,用户指定):XML 自闭合式退役,改 hash 式 `# mNNNNN`。动机:
+ * XML 形态与训练语料中的 tag 家族同形,常驻上下文会干扰模型 thinking/工具调用的结构
+ * 可靠性;hash 形态在语料里只是普通标题文本,零结构语义。识别正则对 hash 形态要求整
+ * 5 位数字(短号不认,防误伤 "# M3 螺栓" 这类正文标题被改写吞号);旧 XML 形态仍识别
+ * (存量落盘自标签注入时就地迁移);自标签改写只对 assistant 消息做,user/toolResult
+ * 一律前置注入(防 user 正文以 `# mNNNNN` 开头时被吞)。
+ *
  * 纯回声静默替换(2026-12-03,用户裁定):message_end 剥离后整块只剩裸 ref 或为空时,
  * 直接清空且不触发邻域提醒——纯回声消息零内容价值,提醒是纯噪音;提醒只留给回声
  * 混入真实正文的块(那里模型才需要被纠偏)。
@@ -74,19 +81,40 @@ import { Type } from "typebox";
 const STATE_TYPE = "acp-state"; // pi.appendEntry 的 customType(不参与 LLM 上下文)
 const REF_PREFIX = "m";
 const REF_WIDTH = 5;
-// 2026-12-03:配对式 <msg-ref>mNNNNN</msg-ref> 改为自闭合属性式 <msg-ref id=mNNNNN/>。
-// 动机:配对式仍保留 </msg-ref> 结尾形态,模型输出端存在"补全闭合标签"的残余诱因;
-// 自闭合单标签彻底消除闭合标签模式,且 id 属性让 ref 与标签浑然一体(剥离更简单)。
-const ID_TAG_PREFIX = `<msg-ref id=`;
-const ID_TAG_SUFFIX = `/>`;
+// 2026-12-03:配对式改为自闭合属性式 <msg-ref id=mNNNNN/>。2026-12-14(用户指定):
+// XML 形态整体退役,改 hash 式 `# mNNNNN`——XML 形态与训练语料中的 tag 家族同形,
+// 常驻上下文会干扰模型 thinking/工具调用的结构可靠性;`# mNNNNN` 在语料里只是普通
+// 标题文本,零结构语义。注入是每请求对 deep copy 就地做的,旧格式不落盘、换版即全量
+// 切换;识别正则同时覆盖新旧形态(旧 XML 仅防御存量落盘自标签的就地迁移与历史回声)。
+const makeTag = (ref: string): string => `# ${ref}`;
 const REF_RE = /^m(\d{1,5})$/;
 const BLOCK_REF_RE = /^b(\d+)$/;
 
-// 2026-12-08:开头自标签识别(宽松:大小写/引号/自闭合斜杠/旧配对式/无属性形态都认,
-// 含紧邻裸 ref 与闭合标签)。仅锚定“文本开头的自标签”——围栏/行内引文天然匹配不到
-// (标签不在开头);正文其余位置的标签一律不管(拥抱+暗中修正,用户裁定)。
-const LEADING_TAG_RE =
-	/^\s*<msg-ref(?:\s+id\s*=\s*["']?m\d{1,5}["']?\s*\/?\s*|[^<>]*?)>(?:\s*m\d{1,5})?(?:\s*<\/msg-ref>)?/i; // 闭合标签可选,仅在真有闭合标签时才连带前导空白(不吞标签与正文间空格)
+// 2026-12-08:开头自标签识别。两种形态:
+// ① hash 式(现行):`#{1,6}` + 整 5 位数字。短号不认——防误伤 "# M3 螺栓"/"# m5 笔记"
+//    这类正文标题被改写吞号(5 位零填充是注入的唯一形态,模型回声必带足位数);
+//    后随一条裸 ref 回声可选吞并(自标签+回声号码的双贴形态)。
+// ② 旧 XML 式(迁移防御):自闭合属性式/旧配对式/大小写引号变体,1-5 位数字。
+// 仅锚定“文本开头的自标签”——围栏/行内引文天然匹配不到(标签不在开头);正文其余
+// 位置的标签一律不管(拥抱+暗中修正,用户裁定)。
+const LEADING_TAG_RE = new RegExp(
+	"^\\s*(?:" +
+		"#{1,6}\\s*[mM]\\d{5}(?!\\w)[ \\t]?(?:[ \\t]*[mM]\\d{5}(?!\\w))?" +
+		"|" +
+		'<msg-ref(?:\\s+id\\s*=\\s*["\']?[mM]\\d{1,5}["\']?\\s*/?\\s*|[^<>]*?)>(?:\\s*[mM]\\d{1,5})?(?:\\s*</msg-ref>)?' +
+	")",
+	"i",
+);
+
+/** 把消息开头的旧自标签改写成当前形态(tag + 其余正文),无标签返回 null。
+ *  标签与正文同行时补换行分隔(顺带吃掉前导水平空白):hash 形态是 markdown 标题,
+ *  不换行会把正文并进标题行。 */
+function rewriteLeadingTag(text: string, tag: string): string | null {
+	const m = LEADING_TAG_RE.exec(text);
+	if (!m) return null;
+	const rest = text.slice(m[0].length).replace(/^[ \t]+/, "");
+	return tag + (rest && !rest.startsWith("\n") ? "\n" : "") + rest;
+}
 
 // ---- 用量提示(自然边界触发,用户偏好:控制带 180K~250K,不要频繁 nudge)----
 // 软限:超过后在自然边界(agent 一轮结束/todo 完成)提示;目标:提示里让模型压到这儿
@@ -358,10 +386,11 @@ function entryMessage(entry: any): any {
 	return entry?.message ?? entry?.data ?? undefined;
 }
 
-/** 给一条消息的开头写入 msg-ref 标签(自闭合属性式 <msg-ref id=mNNNNN/>,就地修改 deep copy)。
- *  开头已有标签(模型自标签,经 message_end 修正后落盘)→ 就地改写为当前 ref:原生
- *  compaction/branch 行插入会使行号漂移,落盘标签的号码可能过期,替换保证模型永远
- *  看到与本次请求一致的有效号码;否则前置注入。位置在开头而非结尾:结尾注入让"每条
+/** 给一条消息的开头写入 ref 标记(hash 式 `# mNNNNN`,就地修改 deep copy)。
+ *  assistant 开头已有自标签(模型回声,经 message_end 修正后落盘)→ 就地改写为当前
+ *  ref:原生 compaction/branch 行插入会使行号漂移,落盘标记的号码可能过期,替换保证
+ *  模型永远看到与本次请求一致的有效号码;否则前置注入。user/toolResult 一律前置——
+ *  落盘自标签只可能出自模型回声,前置可防 user 正文以 `# mNNNNN` 开头时被改写吞内容。位置在开头而非结尾:结尾注入让"每条
  *  消息都以 </tag> 收尾"成为强模式,模型输出端会模式补全出结尾标签流(2026-11 实证的
  *  主要幻觉形态);没有 text block(纯 toolCall 消息,agentic 会话里占多数)就不动、
  *  也不新建块(用户裁定:无中生有的文本块本身是异常模式):这些消息的 ref 由相邻
@@ -370,17 +399,22 @@ function entryMessage(entry: any): any {
 function injectIdTag(msg: any, ref: string): void {
 	if (!msg || typeof msg !== "object") return;
 	const c = msg.content;
-	const tag = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}`;
+	const tag = makeTag(ref);
+	const apply = (t: string): string => {
+		if (msg.role === "assistant") {
+			const rewritten = rewriteLeadingTag(t, tag); // 开头已有自标签(含旧 XML 形态)→ 就地改写
+			if (rewritten !== null) return rewritten;
+		}
+		return tag + (t.startsWith("\n") ? t : "\n" + t);
+	};
 	if (typeof c === "string") {
 		if (!c.trim()) return;
-		const m = LEADING_TAG_RE.exec(c);
-		msg.content = m ? tag + c.slice(m[0].length) : tag + (c.startsWith("\n") ? c : "\n" + c);
+		msg.content = apply(c);
 	} else if (Array.isArray(c)) {
 		// 第一个非空 text block(跳过 thinking 等非文本块);没有就不动
 		for (const b of c) {
 			if (b?.type === "text" && typeof b.text === "string" && b.text.trim()) {
-				const m = LEADING_TAG_RE.exec(b.text);
-				b.text = m ? tag + b.text.slice(m[0].length) : tag + (b.text.startsWith("\n") ? b.text : "\n" + b.text);
+				b.text = apply(b.text);
 				return;
 			}
 		}
@@ -481,10 +515,10 @@ function nudgeText(tokens: number, limits: AcpLimits, hint = ""): string {
 	return (
 		`[context-prune] Context check-in: ${tokens.toLocaleString()} tokens (${((tokens / limits.window) * 100).toFixed(1)}% of ${limits.window.toLocaleString()}). ` +
 		`Usage is above the ~${limits.soft.toLocaleString()} working band. When current work reaches a stopping point, ` +
-		`use \`compress\` (mNNNNN ids from <msg-ref id=mNNNNN/> tags as startId/endId) to summarize completed ranges ` +
+		`use \`compress\` (mNNNNN ids from the \`# mNNNNN\` marker at the start of each message as startId/endId) to summarize completed ranges ` +
 		`and free ~${need.toLocaleString()} tokens, bringing usage toward ~${limits.target.toLocaleString()}. ` +
 		`If everything is genuinely still in active use, continue and compress later. ` +
-		`Open your reply with the usual <msg-ref id=mNNNNN/> tag; an off number is silently corrected.` +
+		`Open your reply with the usual \`# mNNNNN\` marker; an off number is silently corrected.` +
 		hint
 	);
 }
@@ -929,8 +963,9 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			if (!m) return;
 			const rows = getAlignmentRows(ctx);
 			const ref = REF_PREFIX + String(rows.length + 1).padStart(REF_WIDTH, "0");
-			const fixed = `${ID_TAG_PREFIX}${ref}${ID_TAG_SUFFIX}` + b.text.slice(m[0].length);
-			if (fixed === b.text) return; // 号码已对且形态规范:零改动
+			const fixed = rewriteLeadingTag(b.text, makeTag(ref));
+			if (fixed === null) return; // 不会发生(上一行刚匹配过),防御
+			if (fixed === b.text) return; // 号码已对且形态规范(含换行分隔):零改动
 			const newC = c.slice();
 			newC[i] = { ...b, text: fixed };
 			return { message: { ...msg, content: newC } };
@@ -951,7 +986,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			console.error(`[acp] ALIGNMENT BROKEN: rows=${rows.length} msgs=${msgs.length} — prune & id-tag injection disabled this request`);
 		}
 
-		// prune + 注入 msg-ref 标签(单循环完成:先决定保留,保留则就地注入标签)
+		// prune + 注入 ref 标记(单循环完成:先决定保留,保留则就地注入标记)
 		const refByEntryId = buildRefMap(rows);
 		const hasCompressed = Object.keys(state.prune.byMessageId).length > 0;
 		// 锚点隐藏:被完全消费的 compress 调用(摘要已被高层块取代)整体移出上下文
@@ -1007,7 +1042,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		label: "Compress Context",
 		description:
 			"Compress one or more conversation ranges into summaries. Each range needs startId/endId " +
-			"(the mNNNNN ids shown in the <msg-ref id=mNNNNN/> tag at the start of each message) and a `summary` you write that replaces all content in the range. " +
+			"(the mNNNNN ids shown in the `# mNNNNN` marker at the start of each message) and a `summary` you write that replaces all content in the range. " +
 			"Keep only essential details: conclusions, file paths, decisions, exact values. The summary replaces the " +
 			"original messages in future context — write it as if the team needs to continue from it. Batch multiple " +
 			"non-overlapping ranges in one call. Never compress the last few messages (still in active use). " +
@@ -1017,7 +1052,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		promptGuidelines: [
 			"Use compress to summarize COMPLETED conversation ranges (concluded topics, verbose exploration, " +
 				"repetitive tool output) into concise summaries, freeing context. Specify boundaries with the mNNNNN " +
-				"ids from <msg-ref id=mNNNNN/> tags and write a complete technical summary.",
+				"ids from `# mNNNNN` markers and write a complete technical summary.",
 			"When old compress blocks accumulate, distill them: compress with startId/endId as block refs (bN..bM) " +
 				"replaces several old summaries with one higher-tier summary.",
 			// 2026-12-08 用户裁定:拥抱自标签(方针反转)。模型浸泡在"每条消息开头都有
@@ -1026,12 +1061,12 @@ export default function acpExtension(pi: ExtensionAPI): void {
 			// "无正文不注入"说明,鼓励开工/转向时写简短正文,消息才有可寻址的标签
 			// 2026-12-13 用户指定:guidelines 写明编号推算式——下一 id = 上一消息 id + 1 +
 			// 其间 toolCall 数(每条 toolResult 各占一号,纯 toolCall 消息占号但不带标签)
-			"<msg-ref id=mNNNNN/> tags at the start of each message are system-injected markers. " +
-				"Embrace the pattern: open each reply with exactly one <msg-ref id=.../> tag (next id = previous message's id + 1 + " +
+			"`# mNNNNN` markers at the start of each message are system-injected markers. " +
+				"Embrace the pattern: open each reply with exactly one `# mNNNNN` line (next id = previous message's id + 1 + " +
 				"the number of tool calls issued since then, because each tool call's result occupies its own id; " +
 				"the system silently corrects an off number), and omit it only when the reply has no body text. " +
-				"Tags belong at the start only — refer to earlier messages in prose (bare mNNNNN or plain description). " +
-				"Messages with no text of your own carry no tag — so briefly state your intent before starting a piece of " +
+				"Markers belong at the start only — refer to earlier messages in prose (bare mNNNNN or plain description). " +
+				"Messages with no text of your own carry no marker — so briefly state your intent before starting a piece of " +
 				"work or exploration, and state findings, results, or decisions when completing or pivoting; " +
 				"these short statements keep each step addressable and summarizable.",
 		],
@@ -1040,7 +1075,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				Type.Object({
 					topic: Type.Optional(Type.String({ description: "Short label (3-5 words) for this range" })),
 					startId: Type.String({
-						description: "Start ref: mNNNNN (message, from the <msg-ref id=mNNNNN/> tag) or bN (block id, for tier distillation)",
+						description: "Start ref: mNNNNN (message, from the `# mNNNNN` marker at the message start) or bN (block id, for tier distillation)",
 					}),
 					endId: Type.String({
 						description: "End ref (inclusive): mNNNNN or bN. Must match startId's kind.",
@@ -1081,7 +1116,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 				const startIdx = refToIndex(item.startId);
 				const endIdx = refToIndex(item.endId);
 				if (startIdx === null || endIdx === null) {
-					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (copy mNNNNN from <msg-ref id=mNNNNN/> tags)`);
+					results.push(`✗ ${item.startId}–${item.endId}: invalid ref (copy mNNNNN from \`# mNNNNN\` markers)`);
 					continue;
 				}
 				if (startIdx >= rows.length || endIdx >= rows.length) {
