@@ -48,7 +48,8 @@ bigmodel-project: proj_xxxxx
 | `GET /api/monitor/credit-usage/activity` | 日粒度活跃度(tokens/时长/连活天数) | startTime/endTime + 分页 |
 | `GET /api/monitor/credit-usage/sub-account-rank` | 团队成员用量排行 | 需 org+proj 头;仅主账号可访问(成员 500 "仅企业主账号可访问成员排行榜") |
 | `GET /api/biz/subscription/enterprise/v2/balance` | 团队现金/赠送余额 | 需 org+proj 头 |
-| `GET /api/biz/customer-package-reset/list` | 5h/周限额重置历史(触发过限额才有记录;其字段名 fiveHourResets/weekResets 确认 unit=6=周) | targetType=TEAM\|PERSONAL;TEAM 需 org 头 |
+| `GET /api/biz/customer-package-reset/list` | 5h/周限额重置历史(触发过限额才有记录;其字段名 fiveHourResets/weekResets 确认 unit=6=周)。`weekResets[]/fiveHourResets[]` 内 `available:true` 的条目即"可用重置卡",含 recordId/grantType(如 GLOBAL)/expireTime | targetType=TEAM\|PERSONAL;TEAM 需 org 头 |
+| `POST /api/biz/customer-package-reset/use` | **消耗一张重置卡,立即清零对应窗口用量**并顺延重置锚点。body: `{targetType, resetType:"WEEK"\|"FIVE_HOUR", recordId, grantType, requestId}`(requestId 为 UUID 幂等键)。API key+org 头即可鉴权,无需 web JWT(2026-12-14 实测 200)。前端 reset-quota-card 组件逆向自 chunk(usage-stats 路由,chunk id→hash 映射在 runtime.js 的 `.u=function` 内,URL 形如 `js/<id>.<hash>.js`) | 同 list;**消耗性动作,阈值外禁调** |
 | `GET /api/biz/customer/getCustomerInfo` | 账号信息+完整组织树(org/project ID 在此) | **仅 web JWT,API key 403** |
 
 前端真相(bigmodel.cn bundle 逆向):org/project 头由 axios 拦截器从 localStorage(`Organizations`/`Proj...`)注入,纯客户端选择;不存在 key→组织 的服务端自动解析。同一账号的任意 key 均可查其所属组织的 type=2 积分。
