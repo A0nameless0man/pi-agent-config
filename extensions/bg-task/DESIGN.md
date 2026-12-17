@@ -278,6 +278,13 @@ pi-sessions 的跨会话消息(peer 会话消息/子代理报告/恢复报告)�
 - **修复二**:sandbox-host.ts `loadCodemode()` 挂 catch 清缓存(rejected 时把 codemodePromise 置回 undefined),下次 task_start 重新解析。与修复一正交，保留作健壮性兜底。需重启 pi/reload 生效。
 - **降级预案**:两修复均需重启才生效的会话里,用后台子代理跑 watch_loop.sh(单 bash 调用内 30s 轮询、终态即退)代替调度器,当日 tenhou 扫描即此模式完成。
 
+## 9.3 `sh` 两参形式的选项被丢弃 + 超时只杀直接子进程(2026-12-15 实证)
+
+- **现象**:把 colcon 构建放进任务脚本的 `await sh("bash build.sh", {timeout_ms: 3600000})`,任务在整 600 s 到终态并报 critical;`build.sh` 的 flock→pixi→colcon→make→cc1plus 全部还活着并把构建跑完(`Finished <<< irail_local_planner [22min 19s]`),但脚本后半段(BUILD_RC、检查器、闸门标记文件)没有执行,日志只剩 START 行与 tail 进程在 colcon 退出后吐出的末 60 行。同一晚换了 `timeout_ms: 3600000` 再犯一次,仍在 600 s 醒。
+- **根因一(选项丢失)**:`sandbox-host.ts` 把 `SandTool[]` 原样挂成 globals,execute 里注释写明"globals 默认传第一个实参"——`sh(cmd, opts)` 的 `opts` 被静默丢弃,只有对象形式 `sh({cmd, cwd, timeout_ms})` 生效。工具说明(bg_task_start 的 description)写的却是两参形式 `await sh(cmd,{cwd,timeout_ms})`,与实现不一致。
+- **根因二(只杀直接子进程)**:`runSh` 超时回调 `child.kill("SIGKILL")` 只作用于 `bash -c` 直接子进程;`bash -c "bash x.sh"` 对单条简单命令会 exec,直接子进程就是脚本 bash 本体,其后代成孤儿继续跑。超时上限 `SH_MAX_TIMEOUT_MS = 30 min`(默认 10 min),所以任何构建都放不进一次 `sh`。
+- **处置**:(1) 用法——长作业按 watchdog skill 标准调用序列在普通 bash 调用里 `nohup … & disown` 分离启动,任务只轮询日志/PID;`sh` 只放 30 分钟内能结束的探针与补跑步骤;(2) 判读——任务终态报失败而日志无 DONE 行时,先 `pgrep -f '<脚本>[.]sh'` / `kill -0 <colcon pid>` 看后代是否还活着,活着就改挂轮询看护、结束后手动补跑脚本后半段,不要重起构建(会与孤儿抢同一棵构建树);(3) 待办——`sh` 原语接受第二个实参 `{cwd, timeout_ms}` 并合并进对象(一行改动),使实现与工具说明一致;改动需 `/reload` 生效,会取消名下任务,当晚会话未做。
+
 ## 10. 参考
 
 - pi 0.99.0/0.99.1 CHANGELOG:github.com/earendil-works/pi(packages/coding-agent/CHANGELOG.md)

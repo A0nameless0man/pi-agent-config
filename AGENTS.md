@@ -66,6 +66,7 @@ pi 核心工具仅包含 read / write / edit / bash,**没有 `task` 工具**。�
 -   **超长无进展 tool call 自动终止（重要陷阱，机制已实证 2026-09-30）**:终止者不是 pi-subagents/pi core（两者均无工具调用时长超时，已全量枚举源码确证），而是**本机 GLA heartbeat 的 subagent hang 升级**：子代理无进展（判据仅 toolUses 与输出 token，工具结束才计数）达 30min（默认；GLA settings 键 `subagentHangEscalationMinutes`，0=禁用，1-4 回落 30）时经 `subagents:rpc:stop` abort，报错 "This operation was aborted"，状态误标 "STOPPED BY THE USER"（与用户无关、与 OOM 无关；实测四要素全中，详见 extensions/bg-task/DESIGN.md §9）。长时监视**已改用 bg-task 扩展**（watchdog skill 的 bg_task_start + bg_task_join 事件驱动阻塞,2026-09-30 落地）,不再需要短轮询规避;escalation 已全局设 0（`subagentHangEscalationMinutes`）。历史短轮询模式（watchdog.sh,已退役）仅存于 git 历史
 -   **bg-task 沙箱没有 `setTimeout` / `setInterval`**（2026-12-17 实证）：等待只能用顶层裸函数 `await sleep(ms)`。自己写 `new Promise(r => setTimeout(r, ms))` 会在首次等待时抛 `ReferenceError: setTimeout is not defined`，任务当场结束——而终止告警要等到下一次 `bg_task_join` 才送达，中间看护是空跑的（一次上线看护因此从头到尾没探过一次）。任务启动后先看一眼 `bg_task_status`，确认基线 emit 之后任务仍是 running 再离开
 -   **`resume` 被拒 "Agent is already processing" 而代理并无活动(2026-12-10 实证)**:子代理写完最终报告(或回合末尾调用了记忆类工具)后,其 pi 会话可能停在"处理中"而不收尾--转录文件在最终消息后零增长,`get_subagent_result` 能取到报告,但 `resume` 每次先回"已恢复"再立刻报 already processing,`steer_subagent` 报 not running。不要重起一个新代理丢掉它的上下文:`session_list` 找到标题形如 `worker#<代理 id 前 8 位>` 的会话,`session_cancel_turn` 取消挂住的回合,再 `resume` 即生效(保留原上下文)。预防:`agents/worker.md` 已内置「结束时不要调用记忆类工具」,自建 agent 也应在定义里写明
+-   **pi 在会话运行中被升级会让懒加载模块失效（2026-12-13 实证）**：磁盘上的 `pi-coding-agent/dist/bundle/chunks/*.js` 被替换后，已运行的会话里按需加载的 codemode 与 bg-task 沙箱找不到旧 chunk——`codemode` 报 `Cannot find module …/chunks/execute-*.js`，`bg_task_start` 起的任务在 0.15 秒内以 `SyntaxError: Unexpected end of JSON input` 出错且什么都不执行（`~/.pi/agent/.bg-task/<task>.json` 的 `failure.detail=sandbox`）。read / edit / write / bash 等已加载的工具不受影响。处置：确认没有名下后台任务后 `/reload`；要跨越重载的长作业放 tmux（`tmux new-session -d` 起跑并往日志写 DONE 行），重载后查日志续接
 -   **上下文传递**:`Agent` 的 prompt 即任务交接文档,必须包含下方 目标 / 工作环境 / 约束条件 / 参考信息 四要素
 -   **管理命令**:`/agents` 交互菜单(查看运行中 agent、创建/编辑自定义 agent、调整并发/嵌套深度等)
 
@@ -88,6 +89,7 @@ pi 核心工具仅包含 read / write / edit / bash,**没有 `task` 工具**。�
     -   存在图像输入、或产出需要"看"来验证时,必须实际读图,**禁止凭文字描述或想象臆测图像内容**
     -   在用模型(glm-5.4 / glm-5.3-flash / deepseek-flash)均多模态:**边执行边用视觉的工作**(截图→核对→修改迭代、UI 调到与设计稿一致、可视化生成后自检)按难度派 `worker` 基座,模型用 glm-5.4(复杂迭代)或 glm-5.3-flash(简单核对);一次性判读或需要隔离大图(避免占用主上下文)时派 `worker` + 快速档模型,或本机 `qwen-vision`
     -   主模型自身多模态时直接读图(vision-nudge 扩展会在系统提示词中提醒充分用眼);若当前模型 text-only(如切到 deepseek-v4-pro),改派多模态模型的 worker
+    -   **数值型读图先放大**(2026-12-15 实证):1920×1080 截图里的 HUD、表格小字直接读会凭空读出负号——同一会话三次把 `freeze − (U + T_p) 0.20`、`e_y=0.156`、`v_cmd=0.13` 读成负值,其中一次据此向用户报告了并不存在的「顶栏与读数面板符号相反」并写进了文档。做法:对要取数值的区域用 PIL 裁剪并放大 3 倍以上再读;缩图只用来判断布局与有无元素,不用来取数值;读出的「异常符号」先当可疑,放大确认后再下结论或写进文档
 
 ## 任务交接示例
 
@@ -478,6 +480,36 @@ cargo build --release 2>&1 | tee /tmp/build.log
 **根因**:项目自带的校验脚本未必真的在校验。实证:Vue 项目的 `npm run type-check` 是 `vue-tsc --noEmit`,而根 `tsconfig.json` 是 solution 风格(`files: []` + `references`),不带 `-p <子项目>` 时 vue-tsc 一个文件都不检查,脚本恒绿;真正的检查只存在于 pre-commit 钩子里(`-p tsconfig.app.json`)。于是“type-check 通过”被当成事实一路带着走,一个类型错误(接口上不存在的属性)直到提交时才被钩子拦下。同族形态:`pytest -k` 关键字拼错选中 0 个用例、eslint 对被 ignore 的目录静默跳过、测试框架没发现任何测试文件、lint 配置根本没加载。
 
 **必须**:(1) 接手或引用一个校验命令(项目脚本、CI 片段、别人给的命令)时,先确认它对已知坏输入会红——注入一个故意错误跑一次;成本高的校验至少看它报告的对象数(用例数、文件数)非零且量级合理;(2) 本地校验命令直接照抄 .pre-commit-config.yaml / CI 里的 entry——同一天第二次踩:项目文档里的 `mypy app/` 不带 `--config-file app/pyproject.toml`,仓库根没有 pyproject.toml 时退回宽松档,严格档的错误只有钩子才报;发现两套不一致时以会红的那套为准,并修掉恒绿的那套;(3) 汇报“校验通过”时带上它实际检查了什么(多少用例、什么范围),没有对象数的“通过”不写;(4) 同一条命令本地绿、CI 红时,先比对依赖版本(本地 `pip list` 对 CI 安装日志)——本地环境落后于依赖声明时,依赖库自带的类型标注随版本变化,错误只在 CI 的版本下出现(2026-12-16 实证:venv 里 SQLAlchemy 2.0.50,项目声明 >=2.1,CI 装到 2.1.10,两处行类型只有 CI 的 mypy 报错);在按声明新建的临时环境里复现并验证,不要顺手升级共用的开发环境。
+#### 陷阱 18:WSL 里 `/mnt/h`(移动盘)挂载失效,重挂时漏掉 `uid=/gid=` 会让 `rsync -a` 整批失败(2026-12-13 实证;2026-12-11 有会话遇到前半段后放弃)
+
+**根因**:`.wslconfig` 开了 `virtiofs=true` 时,盘符在 WSL 启动时自动挂载;移动盘断开重连后 WSL 不会重挂,`/mnt/h` 留下失效挂载——`ls /mnt/h` 报 `Invalid argument`、`stat -f` 报 `No such device`,而 Windows 侧的盘是好的。按 `sudo mount -t drvfs H: /mnt/h` 重挂会打印“Mounting virtiofs child for H: failed 22, falling back to Plan9”,回退到 9p 属正常(慢一些,够用)。但手工挂载不带 `uid=`/`gid=`(自动挂载默认带当前用户的)时,全部文件显示为 root 所有,`access=client` 下本用户进程的 `fchmod`/`fchown`/`utimensat` 一律 EPERM——`rsync -a` 建完临时文件紧跟着 `fchmod`,于是报一屏 `mkstemp "…/.xxx.YYYYYY" failed: Operation not permitted` 并以 code 23 退出:目录建出来了、文件一个没有。同一目录里 `touch`/`mktemp`/Python 建文件都正常,容易误判成目录权限或 tmux 环境问题。
+
+**必须**:(1) `/mnt/h` 报上述错误时先确认 Windows 侧的盘在不在:`cd /mnt/c/Windows && cmd.exe /c "vol H:"`(`cmd.exe` 要从 Windows 目录起才没有 UNC 警告;引号内不要让反斜杠紧挨闭引号——`"dir H:\\"` 会被解析成转义引号而报“文件名、目录名或卷标语法不正确”,要写 `"chdir /d H:\\ && dir"`)。(2) 盘在就重挂:`sudo umount -l /mnt/h && sudo mount -t drvfs -o rw,noatime,uid=$(id -u),gid=$(id -g) H: /mnt/h`,之后用 `ls -ld` 确认文件归当前用户再开始拷贝。(3) 往移动盘写数据失败时,报错里的“mkstemp failed”不一定真是 mkstemp 失败,用 `strace -e trace=%file,fchmod,fchown,utimensat` 看建文件之后的那一步。WSL 重启后自动挂载会恢复 virtiofs,不需要这套操作;bag 在 H 盘的既有位置是 `/mnt/h/slam_bags/`(去后缀目录 = 可回放版,`_zst` = 压缩原件)。(4) H 盘是 exFAT,mtime 被取整到最近的偶数秒(26.93 s→26、03.04 s→04),rsync 重跑时约一半文件被快速比对判为“已变”而两侧整文件重读,往 H 盘同步一律带 `--modify-window=1`。从车端取规划器录制用 `fetch_fieldlog.sh <会话名>`(在 `~/.local/bin`,本机私有、不入仓库):含上述挂载与属主前置检查,传完后两侧独立算 SHA256、逐行一致才写 `SHA256SUMS`。
+
+(5) 往回退到 Plan9 的 `/mnt/h` 上写需要**创建符号链接或跨目录改名**的东西会报 `Operation not permitted`（2026-12-16 实证：pytest 的 `--basetemp` 放在 `/mnt/h` 上，建图相关三个目标共 358 例因 `lio_offline` 符号链接与地图改名而失败，而普通读写都正常）——这类测试的临时目录不能放在回退到 9p 的盘上；判别方法是 `ln -s a /mnt/h/<临时>/b` 试一下。
+
+#### 陷阱 17:同一工作树里有并发 worker 时,不带路径的 `git commit` 会把别人的暂存改动一并提交(2026-12-13 实证)
+
+**根因**:后台子代理用 `git rm`/`git mv` 后,删除与改名已经在共享索引里;主会话只想提交自己的一个文件,写了 `git add -- <文件> && git commit -F <信息>`(不带路径)——`git commit` 提交的是**整个索引**,于是六个还没配上实现的删除跟着进了提交,HEAD 变成坏的状态(`irt2_deploy.py` 仍导入已不存在的模块)。`git status --short` 第一列的 `D `/`R ` 就是这种信号,提交前没看。
+
+**必须**:(1) 同一工作树有并发写入者时,提交前先看 `git diff --cached --stat`,确认索引里只有自己的东西;(2) 要提交的内容等于工作区时用 `git commit -F <信息> -- <路径…>`(只提交这些路径的工作区内容,其余暂存改动原样留在索引里);(3) 要提交的文件里混着别人未完成的改动(同一文件两个任务的 hunk)时,用临时索引做部分提交——`GIT_INDEX_FILE=/tmp/x.idx git read-tree HEAD` → `git apply --cached <只含自己 hunk 的补丁>`(相邻 hunk 被合并时改为 `git hash-object -w` 写入自己想要的内容再 `git update-index --cacheinfo 100644,<blob>,<路径>`)→ `git add -- <整文件>` → `TREE=$(git write-tree)` → `git commit-tree $TREE -p HEAD -S -F <信息>` → `git update-ref refs/heads/<分支> <新提交> <旧提交>`;之后在主索引里 `git reset -q HEAD -- <这些路径>`,否则它们会显示成“暂存的反向改动”;(4) 坏提交没推送时用 `git reset --soft HEAD~1` 撤回重做,不要在坏提交上再叠提交。例外:工作树里只有自己时,`git add` + `git commit` 照常。
+
+#### 陷阱 18:`pgrep -x` / `comm` 全名比较对超过 15 字符的进程名恒不匹配,探针假阴性(2026-12-14 实证)
+
+**根因**:Linux 的 comm 字段最多 15 字符,`ocp_planner_node`、`nav_runtime_node` 这类 16+ 字符的进程名在 `ps -o comm`、`pgrep -x`、`pidof` 眼里都被截成 `ocp_planner_nod`。`pgrep -x <16 字符名>` 只在 stderr 发一行警告(经 ssh 与 stdout 交错,极易漏看或误读成只针对别的调用)并返回空;`[ "$(ps -o comm= -p $p)" = ocp_planner_node ]` 同样恒假。实测在车端探「规划器是否在跑」,前两轮探针都报「未运行」,而规划器已跑了 22 分钟;录制器要从在跑的进程继承 ROS/DDS 环境,若据此在「无环境可继承」下起录制,会得到一份录不到任何数据的空包。
+
+**必须**:(1) 进程名超过 15 字符时,用 `pgrep -f '<可执行文件路径片段>'` 取候选,再用 `readlink -f /proc/<pid>/exe` 或 `ps -o args=` 核对身份,不要用 `-x`/`comm` 全名比较;(2) 经 `ssh host '<cmd>'` 直接传命令时 `-f` 的模式会自匹配远程 `bash -c` 包装层,模式里写字符类(如 `ocp_planner_nod[e]`)或按 comm 排除 bash/sh;同样的 pgrep 放进脚本文件执行则无此问题;(3) 「未运行」的结论要带有效性哨兵——先看 `uptime`/CPU 占用与「没在跑」是否自洽(本次负载 14.7、`fast_lio` 226% CPU 与「规划器未运行」矛盾,这个矛盾暴露了探针问题);(4) stderr 的 `pgrep: pattern … longer than 15 characters` 出现即说明该次探针无效,不能当作可忽略的噪音。
+
+#### 陷阱 19:被中断的构建留下 0 字节 `.o`,下一次增量构建把它当最新产物,链接成功但目标少跑用例且全绿(2026-12-16 实证)
+
+**根因**:bash 工具的前台调用有约 10 分钟上限(或被中止),编译器被掐断时已经创建了输出文件却没写内容。make/cmake 只比时间戳:0 字节的 `.o` 比源文件新,就被视为最新;链接器对空目标文件不报错(符号没人引用就什么都不缺),gtest 用例是靠静态注册宏进来的——那几个编译单元里的用例直接消失。实测 `test_nav_runtime_node` 少了 3 个 `.o`,只跑 79 例(应为 101)且全部通过,看起来是绿的。
+
+**必须**:(1) 跑共享树上的二进制之前先 `find <build> -name '*.o' -size 0 | wc -l`,非 0 就删掉重编;(2) 门与复核记录的是**用例计数**而不只是退出码——与上一次的计数对比,少了就是这类问题;(3) 超过几分钟的构建脱离到后台(`setsid nohup … &` + 看护),不要在前台等;(4) 同族假通过:`ctest -R <目标>` 在目标不存在时报「No tests were found」且退出码 0,必须核对通过的用例条数。
+
+#### 陷阱 20:长会话的 pi 进程在等工具输出时占满一个核,同机的时延/浸泡测量被它污染(2026-12-16 实证)
+
+**根因**:一个运行了 3 天、上下文经多次压缩的 pi 会话(主工作目录 `/home/huguang/project-codes/iRail/iRail-ros2`,TUI 挂在终端上),在 bash 工具执行期间(包括 `bg_task_join` 等待期间)用 `/proc/<pid>/stat` 的 utime+stime 实测主线程稳定占一个核的 100%,3 天累计 40 CPU 小时;同机另一个较新的 pi 进程空闲时约 30%。于是「系统负载 < 1.5」的空载判定形同虚设(那个 1 就是它自己),C++/Python 两种运行时在同样的合成负载下进程 CPU 都比几天前高一倍以上,单线程解码微基准在负载 1.45 时 P99 11 ms(几天前负载 13.9 时 2.30 ms)。来宾机里 steal 计数为 0,宿主争用看不见。成因没有做定向实验(可能是工具执行期间的动画重绘,开销随会话规模增长)。
+**必须**:(1) 在跑 pi 会话的同一台机器上做时延、浸泡这类对调度敏感的测量前,先看 `top -b -n 2 -d 4` 里 pi 进程的瞬时占用;占比高的会话先结束回合或换新会话(把状态交接到新会话),或让测量由不挂界面的进程起跑;(2) 空载判定不能只看 loadavg,要同时看有没有单个进程稳定占核;(3) 报数时写明测量期间的环境(负载、微基准 P99),和以前的数据对比前先确认环境可比;(4) 看护脚本读进度用带标签的输出行(`echo "A=$(…)"`)再按标签取值——无匹配的 `grep | tail -1` 不产生空行,按行号取值会错位。
 
 ## 文件编辑
 
@@ -584,6 +616,14 @@ cargo build --release 2>&1 | tee /tmp/build.log
 ### 变更大小
 
 尽可能将提交组织成小而完整的多个commit，每个commit本身应当能构建，最好能通过测试（TDD中期望失败的时候除外）
+
+### 开功能 PR 前的三项核对（2026-12-15 实证）
+
+同一功能被两套实现各做一遍、其中一套已合入主干的事故（iRail-ros2 #516 对 #519），根因都在流程而非代码。默认照做；只修 defect、不新建功能分支的小 PR 可以只做第 2 条：
+
+1. **开功能分支的同时，在设计 issue 上声明分支名与负责人**（一条评论即可）。否则别人读到 issue 会直接实现它。
+2. **开 PR 前，把分支基点之后主干上的合并提交标题逐条过一遍**（`git log --oneline --merges <基点>..origin/main`），同主题的要点开看。`git fetch` 之后只看 SHA 变了不够。
+3. **冲突预检用真实合并**：在临时分支上 `git merge --no-commit origin/main` 再 `git merge --abort`。旧式 `git merge-tree` 的文本输出不可靠——它的「changed in both」不覆盖两边**各自新增**的同名文件（add/add 冲突），这类冲突恰恰是功能重叠的信号。
 
 ---
 
