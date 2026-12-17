@@ -1,19 +1,19 @@
 #!/usr/bin/env node
 /**
- * switch-model.mjs — 快速切换 pi 模型 provider profile,批量改写所有子 agent 定义。
+ * switch-model.mjs — 快速切换 pi 模型 provider profile(主会话默认模型)。
  *
- * 模板机制(2026-08 重构):profile 影响的文件不再直接进 git,git 只跟踪 .example
- * 模板;实际文件(settings.json / agents/<role>.md)由本脚本从模板 + profile 派生,
- * 属于机器本地状态(gitignored)。这样各机器可持有不同 provider,同步模板不再冲突。
+ * 模板机制(2026-08 重构;2026-12-18 角色化 agents 派生已移除):profile 影响的文件
+ * 不再直接进 git,git 只跟踪 .example 模板;实际文件(settings.json / models.json)
+ * 由本脚本从模板 + profile 派生,属于机器本地状态(gitignored)。
+ * 子 agent 不再有预定义角色:基座 agents/worker.md 与 agents/scout.md 直接入库,
+ * 模型与推理强度由调用方在 spawn 时以 model/thinking 参数指定(见全局 AGENTS.md)。
  *
  *   模板(tracked)             实际文件(untracked, gitignored)
  *   settings.json.example  →  settings.json
- *   agents/<role>.md.example → agents/<role>.md     (role ∈ profile.agents)
  *   models.json.example    →  models.json          (深合并:标准 provider 以模板为准,
  *                          本地独有 provider 如内网自建保留)
  *
  * 生成规则:
- *   agents/<role>.md   = 模板内容 + frontmatter 的 model:/thinking: 替换为 profile 值
  *   settings.json      = 模板为基底;保留实际文件中模板没有的键(如 lastChangelogVersion
  *                        等 pi 运行时写入的字段);再覆盖 defaultProvider/
  *                        defaultModel/defaultThinkingLevel 为 profile 值
@@ -28,7 +28,7 @@
  *   node switch-model.mjs refresh             # 检测当前激活 profile,从 .example 重新
  *                                             # 生成实际文件(同步模板改动用)。主模型若是经
  *                                             # /model 切到同 provider 的其他模型,refresh 保留
- *                                             # 该选择,只重新派生 agents 与模板键
+ *                                             # 该选择,只重新派生模板键
  *
  * 新机器引导:clone 后先运行 `bash switch-model.sh <profile>` 生成全部实际文件。
  */
@@ -40,7 +40,6 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 const PROFILES_PATH = path.join(dir, "model-profiles.json");
 const SETTINGS_EXAMPLE = path.join(dir, "settings.json.example");
 const SETTINGS_PATH = path.join(dir, "settings.json");
-const AGENTS_DIR = path.join(dir, "agents");
 const MODELS_EXAMPLE = path.join(dir, "models.json.example");
 const MODELS_PATH = path.join(dir, "models.json");
 
@@ -54,38 +53,6 @@ async function readIfExists(p) {
   } catch {
     return null;
   }
-}
-
-/**
- * 在 markdown 的 YAML frontmatter 里替换/新增若干 key: value 行,保留原行尾
- * (CRLF/LF) 与其余内容。若文件没有 frontmatter(前后两个 ---),返回 changed=false。
- */
-function setFrontmatterKeys(md, keys) {
-  const eol = md.includes("\r\n") ? "\r\n" : "\n";
-  const lines = md.split(/\r?\n/);
-  const open = lines.findIndex((l) => l === "---");
-  if (open === -1) return { md, changed: false };
-  const close = lines.findIndex((l, i) => i > open && l === "---");
-  if (close === -1) return { md, changed: false };
-
-  const fm = lines.slice(open + 1, close);
-  const seen = new Set();
-  const body = [];
-  for (const line of fm) {
-    const m = line.match(/^([A-Za-z0-9_-]+):/);
-    if (m && m[1] in keys) {
-      seen.add(m[1]);
-      body.push(`${m[1]}: ${keys[m[1]]}`);
-    } else {
-      body.push(line);
-    }
-  }
-  for (const [k, v] of Object.entries(keys)) {
-    if (!seen.has(k)) body.push(`${k}: ${v}`);
-  }
-
-  const out = [...lines.slice(0, open + 1), ...body, ...lines.slice(close)];
-  return { md: out.join(eol), changed: true };
 }
 
 /** 实际 settings.json 是否存在 → 用于运行时字段保留与激活 profile 检测 */
@@ -183,33 +150,8 @@ async function applyProfile(profiles, name, { keepMainModel = false } = {}) {
   const trailing = exampleRaw.endsWith("\n") ? "\n" : "";
   await writeFile(SETTINGS_PATH, `${JSON.stringify(settings, null, 2)}${trailing}`, "utf8");
 
-  // 2) agents/<role>.md = 模板 + frontmatter model:/thinking: 替换
-  const results = [];
-  for (const [role, spec] of Object.entries(profile.agents ?? {})) {
-    const keys = {};
-    if (spec.model) keys.model = spec.model;
-    if (spec.thinking) keys.thinking = spec.thinking;
-    if (Object.keys(keys).length === 0) {
-      results.push(`  ${role}: SKIP (profile 未定义 model/thinking)`);
-      continue;
-    }
-    const examplePath = path.join(AGENTS_DIR, `${role}.md.example`);
-    const md = await readIfExists(examplePath);
-    if (md === null) {
-      results.push(`  ${role}: SKIP (缺少 ${role}.md.example)`);
-      continue;
-    }
-    const { md: next, changed } = setFrontmatterKeys(md, keys);
-    if (!changed) {
-      results.push(`  ${role}: SKIP (模板无 frontmatter)`);
-      continue;
-    }
-    await writeFile(path.join(AGENTS_DIR, `${role}.md`), next, "utf8");
-    results.push(`  ${role}: ${spec.model ?? "-"} (thinking: ${spec.thinking ?? "-"})`);
-  }
-
-  // 3) models.json 深合并(新模型随模板传播,本地独有 provider 保留)
-  results.push(await syncModelsJson());
+  // 2) models.json 深合并(新模型随模板传播,本地独有 provider 保留)
+  const results = [await syncModelsJson()];
 
   return { results, actual };
 }
@@ -235,12 +177,10 @@ async function main() {
         settings && p.provider === settings.defaultProvider && p.model === settings.defaultModel;
       console.log(`  ${name}${active ? " (active)" : ""}`);
       console.log(`    main: ${p.provider}/${p.model} (thinking: ${p.thinking ?? "?"})`);
-      for (const [role, spec] of Object.entries(p.agents ?? {})) {
-        console.log(`      ${role}: ${spec.model} (thinking: ${spec.thinking ?? "-"})`);
-      }
     }
     console.log("");
     console.log("提示: 模板(.example)有更新后,运行 `switch-model.sh refresh` 重新生成实际文件。");
+    console.log("提示: 子 agent 的模型/推理强度在 spawn 时以 model/thinking 参数指定,不在本脚本管理范围。");
     return;
   }
 

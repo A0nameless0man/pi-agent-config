@@ -8,25 +8,17 @@
 
 ## 任务分解策略
 
-### 1. 计划模式 - 宏观分解
-在计划模式下(`/plan`,需已加载 plan-mode 扩展),分析复杂任务并识别可独立执行的子任务模块:
+### 1. 执行模式 - 动态分解
+执行前先完成宏观分解(全面理解范围、识别组件/依赖/边界),执行中根据自身判断启动子Agent:
 
--   **必须**全面理解用户请求的完整范围和目标
--   **必须**识别任务的主要组件、依赖关系和边界
+-   **必须**全面理解用户请求的完整范围和目标,识别主要组件、依赖关系和边界
 -   **必须**按照高内聚低耦合原则划分任务边界
--   **必须**在规划完成并准备执行时,为每个独立子任务启动专门的Agent
--   **可以**编辑 `.md` 文件来记录计划、更新文档和创建任务清单,但不应修改代码文件
--   **应该**在规划完成后,建议用户退出计划模式(plan mode)进行实际开发
-
-### 2. 执行模式 - 动态分解
-在执行过程中,Agent根据自身判断可进一步启动更多子Agent:
-
 -   **必须**评估当前任务的复杂度是否超出合理范围
 -   **必须**识别任务中可并行或独立执行的子模块
 -   **必须**在遇到需要专业知识的领域时启动专项Agent
 -   **必须**确保每个子Agent有明确的职责边界和交付目标
 
-### 3. 计划与 Spec 的质量原则
+### 2. 计划与 Spec 的质量原则
 
 计划是活文档,不是"亦步亦趋就能成功"的完美蓝图。写计划和执行计划时都需遵守:
 
@@ -69,29 +61,33 @@ pi 核心工具仅包含 read / write / edit / bash,**没有 `task` 工具**。�
 -   **`Agent`** — 启动子Agent,核心参数:`subagent_type`、`prompt`、`description`、`model`、`thinking`、`run_in_background`、`isolated`、`isolation: "worktree"`、`inherit_context`
 -   **`get_subagent_result`** — 查询后台子Agent状态/结果(`wait` / `verbose`)
 -   **`steer_subagent`** — 向运行中的子Agent注入转向消息,无需重启
--   **角色定义**:`~/.pi/agent/agents/*.md`(全局)/ `.pi/agents/*.md`(项目)/ `.agents/agents/*.md`,预置角色包括 `planner`(计划)、`reviewer`(审查)与四档 `worker`(执行,见下方角色模型分工),另内置 `general-purpose` / `Explore` / `Plan`;`Designer` 由 glla 按需生成,不在本仓库模板体系内
+-   **角色定义**:`~/.pi/agent/agents/*.md`(全局)/ `.pi/agents/*.md`(项目)/ `.agents/agents/*.md`。预置角色已全部移除(2026-12-18):只有基座 `worker`(全工具执行)与 `scout`(只读侦察),模型/推理强度由 spawn 参数指定(见下方模型清单);`qwen-vision` 为本机私有视觉测试代理
 -   **并发**:后台子Agent默认 10 并发,现配 6,超出自动排队;`/agents` → Settings 可调整
 -   **超长无进展 tool call 自动终止（重要陷阱，机制已实证 2026-09-30）**:终止者不是 pi-subagents/pi core（两者均无工具调用时长超时，已全量枚举源码确证），而是**本机 GLA heartbeat 的 subagent hang 升级**：子代理无进展（判据仅 toolUses 与输出 token，工具结束才计数）达 30min（默认；GLA settings 键 `subagentHangEscalationMinutes`，0=禁用，1-4 回落 30）时经 `subagents:rpc:stop` abort，报错 "This operation was aborted"，状态误标 "STOPPED BY THE USER"（与用户无关、与 OOM 无关；实测四要素全中，详见 extensions/bg-task/DESIGN.md §9）。长时监视**已改用 bg-task 扩展**（watchdog skill 的 bg_task_start + bg_task_join 事件驱动阻塞,2026-09-30 落地）,不再需要短轮询规避;escalation 已全局设 0（`subagentHangEscalationMinutes`）。历史短轮询模式（watchdog.sh,已退役）仅存于 git 历史
 -   **bg-task 沙箱没有 `setTimeout` / `setInterval`**（2026-12-17 实证）：等待只能用顶层裸函数 `await sleep(ms)`。自己写 `new Promise(r => setTimeout(r, ms))` 会在首次等待时抛 `ReferenceError: setTimeout is not defined`，任务当场结束——而终止告警要等到下一次 `bg_task_join` 才送达，中间看护是空跑的（一次上线看护因此从头到尾没探过一次）。任务启动后先看一眼 `bg_task_status`，确认基线 emit 之后任务仍是 running 再离开
--   **`resume` 被拒 "Agent is already processing" 而代理并无活动(2026-12-10 实证)**:子代理写完最终报告(或回合末尾调用了记忆类工具)后,其 pi 会话可能停在"处理中"而不收尾——转录文件在最终消息后零增长,`get_subagent_result` 能取到报告,但 `resume` 每次先回"已恢复"再立刻报 already processing,`steer_subagent` 报 not running。不要重起一个新代理丢掉它的上下文:`session_list` 找到标题形如 `worker#<代理 id 前 8 位>` 的会话,`session_cancel_turn` 取消挂住的回合,再 `resume` 即生效(保留原上下文)。预防:任务书里写明 worker 结束时不要调用记忆工具
+-   **`resume` 被拒 "Agent is already processing" 而代理并无活动(2026-12-10 实证)**:子代理写完最终报告(或回合末尾调用了记忆类工具)后,其 pi 会话可能停在"处理中"而不收尾--转录文件在最终消息后零增长,`get_subagent_result` 能取到报告,但 `resume` 每次先回"已恢复"再立刻报 already processing,`steer_subagent` 报 not running。不要重起一个新代理丢掉它的上下文:`session_list` 找到标题形如 `worker#<代理 id 前 8 位>` 的会话,`session_cancel_turn` 取消挂住的回合,再 `resume` 即生效(保留原上下文)。预防:`agents/worker.md` 已内置「结束时不要调用记忆类工具」,自建 agent 也应在定义里写明
 -   **上下文传递**:`Agent` 的 prompt 即任务交接文档,必须包含下方 目标 / 工作环境 / 约束条件 / 参考信息 四要素
 -   **管理命令**:`/agents` 交互菜单(查看运行中 agent、创建/编辑自定义 agent、调整并发/嵌套深度等)
 
-**角色模型分工**(由 `model-profiles.json` 定义,`bash ~/.pi/agent/switch-model.sh <profile>` 切换,当前会话立刻换用 `/model`):
--   `worker` 四档高低搭配,按任务难度选档(后缀标出相对上一档降了什么;各档工具权限相同,只差 model + thinking):`worker`(最重档,旗舰 + max)→ `worker-high`(旗舰 + high)→ `worker-flash`(快速档 + high)→ `worker-flash-low`(快速档 + low,最轻;兼做代码侦察与一次性读图)
--   `planner` / `reviewer` — 旗舰模型 + high thinking
--   智谱系三个 profile(coding-personal / coding-company / 按量 zhipu)只用两个模型:旗舰 = glm-5.4(多模态),快速档 = glm-5.3-flash(多模态);deepseek profile 只有 `deepseek-flash` 一个模型(多模态),`worker-high` 与 `worker-flash` 落在同一档
--   订阅分配(用户指定):Windows 本机用 `zhipu-coding-personal`(个人订阅),其余机器一律 `zhipu-coding-company`(公司订阅)
--   `Explore` — 由 glla 管理、继承父模型,不在 profile 里
--   `agents/<role>.md` 是 switch-model 从 `.example` 模板 + profile 生成的**派生文件**:发现某角色模型/档位不对(哪怕是为了绕开子代理报错),改 `model-profiles.json` 或模板后重新生成,**不要直接编辑派生文件**——它会在下次 refresh 被覆盖,且只改了本机、各机漂移(2026-11-23 有会话为绕开子代理 400 直接把全部角色改成 5.3-flash)。例外:没有模板的本机私有 agent(如 qwen-vision)与 glla 托管的文件
--   profile 派生与多机同步机制(.example 模板、install.sh、key 中转)详见 extensions/pi-dev-context/PI-DEV.md(仅在本目录工作时自动注入)
+**模型清单与子 agent 选择**(2026-12-18 起移除全部预定义角色 agent,模型/推理强度在 spawn 时直接指定):
+
+-   **基座 agent(不绑定模型,均继承父会话直到调用方指定)**:`worker`(全工具执行:实现/修复/调查/审查)、`scout`(只读侦察:read/grep/find/ls,定位代码/收集事实);`qwen-vision` 为本机私有视觉代理,锁定 bjf-local
+-   **指定方式**:`Agent` 调用传 `model: "<provider>/<modelId>"` + `thinking: <level>`。优先级:agent .md frontmatter pin > 调用参数 > 继承父会话当前模型。内置 `general-purpose` / `Explore` / `Plan` 已禁用(`subagents.json` 的 `disableDefaultAgents: true`),未知类型名经 `fallbackSubagent: worker` 一律路由到 worker 基座;`SubagentWorkflow` 脚本里显式传 `agentType: "worker"`
+-   **模型能力表**(均多模态,支持读图):
+    -   `glm-5.4` — 智谱旗舰,长上下文:复杂实现、架构设计、代码审查、规划、视觉迭代;thinking high~max
+    -   `glm-5.3-flash` — 智谱快速档:机械性修改、批量并行子任务、一次性读图判读;thinking low~high
+    -   `deepseek-flash` — DeepSeek 按量,单模型:跨厂商备选(见下);服务端 thinking 只折叠为 none/low/high/max
+    -   `qwen4-35b-a3b-fp8` — 本地 bjf 零额度成本:本地视觉实验(qwen-vision 专用);thinking off
+-   **厂商选择原则(用户指定)**:子 agent **默认与主模型同厂商/订阅**——`model` 的 provider 前缀跟随当前会话(Windows 本机 `zhipu-coding-personal`,其余机器 `zhipu-coding-company`,按量 `zhipu` 与 `deepseek` 各机均可);**额度不足或需要打破茧房时换厂商**——智谱配额紧张用 `deepseek/deepseek-flash`(按量)或本地 bjf,需要第二意见/对抗验证/多样性视角(避免单厂商盲区)时也换厂商
+-   **订阅分配(用户指定)**:Windows 本机个人订阅,其余机器公司订阅。主会话默认模型由 `bash ~/.pi/agent/switch-model.sh <profile>` 管理,当前会话立刻换用 `/model`
+-   `agents/worker.md` / `agents/scout.md` / `subagents.json` **直接入库**(非派生),改完 commit 推送;`agents/qwen-vision.md` 本机私有不入库。profile 派生与多机同步机制详见 extensions/pi-dev-context/PI-DEV.md(仅在本目录工作时自动注入)
 
 **视觉任务约束**(涉及图像理解、或产出需要"看"来验证的任务时强制执行):
 -   **触发场景**:UI/页面设计与还原(设计稿 vs 渲染截图对比、布局错位诊断、视觉回归)、2D/3D 空间数学(几何示意图判读、坐标系变换图解、轨迹/点云/地图可视化、仿真场景截图核对)、图表与数据可视化(chart 与数据一致性核对、坐标轴/图例审校、大屏效果检查)、架构/流程/时序图理解与渲染验证、文档影像(PDF/扫描件/表格截图/白板照片提取)、过程验证(浏览器截图验收、图形渲染迭代、报错弹窗/接线图/设备面板判读)
 -   **规则**:
     -   存在图像输入、或产出需要"看"来验证时,必须实际读图,**禁止凭文字描述或想象臆测图像内容**
-    -   在用模型(glm-5.4 / glm-5.3-flash / deepseek-flash)均多模态,视觉工作不再需要独立的 visual 系角色:**边执行边用视觉的工作**(截图→核对→修改迭代、UI 调到与设计稿一致、可视化生成后自检)按难度选 `worker` 档;一次性判读或需要隔离大图(避免占用主上下文)时派最轻档 `worker-flash-low`
-    -   主模型自身多模态时直接读图(vision-nudge 扩展会在系统提示词中提醒充分用眼);若当前模型 text-only(如切到 deepseek-v4-pro),改派多模态档位的 worker
+    -   在用模型(glm-5.4 / glm-5.3-flash / deepseek-flash)均多模态:**边执行边用视觉的工作**(截图→核对→修改迭代、UI 调到与设计稿一致、可视化生成后自检)按难度派 `worker` 基座,模型用 glm-5.4(复杂迭代)或 glm-5.3-flash(简单核对);一次性判读或需要隔离大图(避免占用主上下文)时派 `worker` + 快速档模型,或本机 `qwen-vision`
+    -   主模型自身多模态时直接读图(vision-nudge 扩展会在系统提示词中提醒充分用眼);若当前模型 text-only(如切到 deepseek-v4-pro),改派多模态模型的 worker
 
 ## 任务交接示例
 
@@ -197,9 +193,9 @@ graph TD
 
 ## 第三方扩展私有 fork 约定（用户指定）
 
-GitHub 账号 `A0nameless0man` 下维护第三方 pi 扩展的私有 fork，用于在上游破损或缺失修复时承载本地补丁。约定：fork 的 `main` = 上游镜像（只 fast-forward）；补丁一律走 `fix/<topic>` 分支，上游吸收或自行解决后删除分支。settings.json 的 packages 经模板（settings.json.example）同步，各机需跟进模板变更（settings 本体不入库，易漂移）。当前存在的 fork：
+GitHub 账号 `A0nameless0man` 下维护第三方 pi 扩展的私有 fork，用于在上游破损或缺失修复时承载本地补丁。约定：fork 的 `main` = 上游镜像（只 fast-forward）；补丁一律走 `fix/<topic>` 分支，上游吸收或自行解决后删除分支。settings.json 的 packages 经模板（settings.json.example）同步，各机需跟进模板变更（settings 本体不入库，易漂移）。fork 清单（含已退役）：
 
--   `A0nameless0man/pi-goal-list-loop-audit`（glla，上游 DraconDev/pi-goal-list-loop-audit）。历史补丁（Windows .cmd spawn、abort 续跑）均已被上游吸收，当前零补丁；settings 指向 fork `main`（镜像，滞后由人控制）。2026-12-12 ff 至上游 cc7fdf73（v0.41.5；上次 2026-12-06 38b16e5c）。上游再出致命 bug 时：修复落 fork 分支，settings 改为 `git:github.com/A0nameless0man/pi-goal-list-loop-audit@<branch>`（`@` 后缀 pin 分支，防 pi 自动 reset 回坏 main）
+-   `A0nameless0man/pi-goal-list-loop-audit`(glla,上游 DraconDev/pi-goal-list-loop-audit)——**已退役(2026-12-18)**:goal 插件已从各机 settings 与 packages 移除(连同 /goal /list /loop 工具面),fork 仓库保留在 GitHub 但不再维护。历史补丁(Windows .cmd spawn、abort 续跑)均已被上游吸收,退役时上游 main = cc7fdf73(v0.41.5)
 -   `A0nameless0man/pi-sessions`（上游 thurstonsand/pi-sessions）。`main` 携带 4 个补丁（2026-12-12 已 rebase 到上游 20d84e9/pi-sessions 0.25.1+，**Pi 1.10.0 基线**；上次 2026-12-06 d07d8dd/0.25.0）：①② auto-title 两补丁（标题输入文本化+遵循 ACP 压缩状态+失败请求落盘；默认标题 prompt 要求使用对话语言）；③ broker client socket/重连定时器 unref() 修复 `pi -p` 无会话路径挂死；④ TurnMessageDelivery flush 成功后 emit `pi-sessions:turn_message`，供 bg-task join 感知跨会话消息投递（配套 extensions/bg-task/DESIGN.md §5.6）。五机 pi 1.7.0 + f055a3a 实测 Linux/WSL `pi -p` 冒烟全绿；Windows `-p` 已知问题（非 fork 回归）：① openviking 扩展 keep-alive ref'd socket 致退出挂起（已加 OV 本地补丁⑥修复）；② 冷启动 jiti 编译可达 2-3 分钟。原 stale ctx 崩溃补丁已被上游 0.20.1 `4a96672` 以更完整方案修复，rebase 时弃用。镜像同步时先 rebase 补丁再推。**2026-12-12 五机已完成 pi 1.10.0 升级**：pi-sessions checkout 均已 reset 到 f3180b1、goal-list cc7fdf73，冒烟全绿（Windows pi 1.10.0 + f3180b1 也过）；本次 pi-sessions force-push 后 `pi update --extensions` 在 WSL/ubuntu/debian 实际成功拉到新 SHA，仅 irail 因 github 直连阻断需手动 `source ~/.proxy && git fetch + reset`。注意：WSL 上 `wsl.exe -e bash -c` 前台直跑 `pi -p` 会间歇挂死（控制台中继所致，与 pi/OV/网络无关，strace 实证），后台 `&` 化则稳定（~12s）
 
 ---
@@ -212,7 +208,6 @@ GitHub 账号 `A0nameless0man` 下维护第三方 pi 扩展的私有 fork，用�
 -   `/skill:name` — 显式加载指定 skill
 -   `/reload` — 热重载配置、扩展与 skills
 -   `/compact` — 手动压缩上下文
--   `/plan` — 进入计划模式(需已加载 plan-mode 扩展)
 -   `/settings` — 查看/修改设置
 -   `/login` — 登录/配置 provider 凭证
 

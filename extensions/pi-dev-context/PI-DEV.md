@@ -19,12 +19,11 @@ git 只跟踪**模板与源码**；实际生效文件是**机器本地派生物�
 | git 跟踪 | 本地生成（不入库） |
 |---|---|
 | `settings.json.example` | `settings.json`（switch-model 生成） |
-| `agents/{planner,reviewer,worker,worker-high,worker-flash,worker-flash-low}.md.example` | `agents/<role>.md`（switch-model 生成） |
 | `models.json.example`（仅公开标准 provider） | `models.json`（可含内网自建 provider） |
-| `skills/`、`extensions/`、`install.sh`、`switch-model.*`、`model-profiles.json`（worker 四档高低搭配 + planner/reviewer，详见 AGENTS.md 角色模型分工；zhipu 系三个 profile 只用 glm-5.4 + glm-5.3-flash 两个模型） | `auth.json`、`extensions/openviking-memory/openviking-config.json`、`~/.openviking/ovcli.conf`（官方扩展凭证）、`skills/glm-plan-usage/team.json` |
+| `skills/`、`extensions/`、`install.sh`、`switch-model.*`、`model-profiles.json`（仅主会话默认 provider/model/thinking） | `auth.json`、`extensions/openviking-memory/openviking-config.json`、`~/.openviking/ovcli.conf`（官方扩展凭证）、`skills/glm-plan-usage/team.json` |
+| `agents/worker.md`、`agents/scout.md`、`subagents.json`（2026-12-18 起直接入库，非派生；预定义角色 `.example` 已全部删除） | `agents/qwen-vision.md`（本机私有） |
 
-**核心规则：持久改动必须写 `.example` 模板**。直接编辑实际文件（settings.json、agents/*.md）
-会在下次 switch-model / refresh 时被模板覆盖。
+**核心规则：settings/models 的持久改动必须写 `.example` 模板**。直接编辑实际文件（settings.json、models.json）会在下次 switch-model / refresh 时被模板覆盖。agents 基座与 subagents.json 直接入库，改完 commit 推送即可。子 agent 不再有角色：模型/推理强度由 spawn 参数指定（见全局 AGENTS.md「模型清单与子 agent 选择」）。
 
 ### 同步工作流（日常）
 
@@ -34,13 +33,15 @@ Windows（改模板/加 skill/插件源码）
   → 各 Linux 机器: cd ~/.pi/agent && git pull && bash switch-model.sh refresh
 ```
 
-**"同步各机"的目标清单（用户指定，2026-11-25）**：共 4 台——`hg-dev-ubuntu`、`hg-dev-debian`、`irail`（均 ssh）+ 本机 WSL（Windows 宿主的 WSL Ubuntu，用 `wsl.exe -e bash -c '...'` 访问，非 ssh）。**server-wsl 不在同步范围**。github 直连阻断时，远端 `source ~/.proxy` 后再 pull。AGENTS.md / PI-DEV.md 这类非派生文件只需 pull；settings/agents 派生文件模板变更才需 refresh。
+**"同步各机"的目标清单（用户指定，2026-11-25）**：共 4 台——`hg-dev-ubuntu`、`hg-dev-debian`、`irail`（均 ssh）+ 本机 WSL（Windows 宿主的 WSL Ubuntu，用 `wsl.exe -e bash -c '...'` 访问，非 ssh）。**server-wsl 不在同步范围**。github 直连阻断时，远端 `source ~/.proxy` 后再 pull。AGENTS.md / PI-DEV.md 这类非派生文件只需 pull；settings/models 派生文件模板变更才需 refresh；agents 基座与 subagents.json 入库文件只需 pull。
 
 - refresh 自动检测激活 profile 并从模板重新生成实际文件（provider+model 精确匹配优先；
   主模型被 `/model` 切到同 provider 的其他模型时按 provider 识别，且保留该主模型不覆盖）
-- **模板里删掉某个角色后，各机要手动删对应派生文件** `agents/<role>.md`：switch-model 只生成、
-  从不删除无模板的 `.md`（本机私有 agent 如 qwen-vision、glla 托管的 Designer.md / Explore.md 都属此类，
-  不能一律清理）。残留的旧角色定义会继续被 pi-subagents 当作可用类型加载
+- **2026-12-18 角色化 agents 已整体移除**：模板（6 个 `.md.example`）删除后，各机要手动删
+  对应派生文件 `agents/<role>.md`（switch-model 只生成、从不删除无模板的 `.md`）——本机私有
+  `agents/qwen-vision.md` 与入库基座 `worker.md`/`scout.md` 不能误删。残留的旧角色定义会继续
+  被 pi-subagents 当作可用类型加载。内置 general-purpose/Explore/Plan 由 `subagents.json`
+  （`disableDefaultAgents: true` + `fallbackSubagent: worker`）禁用，未知类型名一律路由到 worker 基座
 - packages 新增（如 `npm:pi-sessions`）要写进 `settings.json.example` 的 packages 数组，
   各机 pull + refresh 后 pi 启动时自动安装（或手动 `pi install npm:<pkg>`）
 - **`pi-sessions` 已改为自维护 fork**：`git:github.com/A0nameless0man/pi-sessions`（原 `npm:pi-sessions`）。

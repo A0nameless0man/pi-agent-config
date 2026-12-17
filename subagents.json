@@ -1,3 +1,5 @@
 {
-  "maxConcurrent": 6
+  "maxConcurrent": 6,
+  "disableDefaultAgents": true,
+  "fallbackSubagent": "worker"
 }
